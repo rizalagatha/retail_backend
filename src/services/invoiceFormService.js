@@ -212,6 +212,126 @@ const FREE_ITEM_PROMO_RULES = {
   },
 };
 
+// [BARU] Mirror dari frontend promoConfig.ts (PROMO_ANNIVERSARY_B3G1).
+// WAJIB disinkronkan manual kalau berubah.
+const PROMO_B3G1 = {
+  proNomor: "PRO-2026-0XX", // <- isi dari hasil SQL
+  cabang: [
+    "K01",
+    "K02",
+    "K03",
+    "K04",
+    "K05",
+    "K06",
+    "K07",
+    "K08",
+    "K09",
+    "K10",
+    "K11",
+    "K12",
+    "K13",
+  ],
+  minPaidQty: 3,
+  namaContains: "COMBED 24S",
+  kategoriAllowed: ["REGULER", "SESIONAL"],
+};
+
+const B3G1_SIZE_ORDER = {
+  XS: 1,
+  S: 2,
+  M: 3,
+  L: 4,
+  XL: 5,
+  "2XL": 6,
+  XXL: 6,
+  "3XL": 7,
+  XXXL: 7,
+  "4XL": 8,
+  XXXXL: 8,
+  "5XL": 9,
+  XXXXXL: 9,
+};
+
+const getB3g1SizeRank = (ukuran) => {
+  const s = (ukuran || "").toUpperCase().trim();
+  if (B3G1_SIZE_ORDER[s] !== undefined) return B3G1_SIZE_ORDER[s];
+  const numeric = parseInt(s, 10);
+  if (!isNaN(numeric)) return numeric + 100;
+  return 999;
+};
+
+const isB3g1EligibleLine = (item) =>
+  (item.nama || "").toUpperCase().includes(PROMO_B3G1.namaContains) &&
+  PROMO_B3G1.kategoriAllowed.includes((item.kategori || "").toUpperCase());
+
+/**
+ * Validasi server-side Anniversary Buy 3 Get 1. Tidak memakai tracker/kuota:
+ * tidak ada batas per customer, RETAIL boleh. Dipanggil dalam transaction saveData.
+ */
+const validateB3g1FreeGift = async (connection, items, cabang) => {
+  const gifts = items.filter((i) => i.isFreeGift);
+  if (gifts.length !== 1 || Number(gifts[0].jumlah) !== 1) {
+    throw new Error(
+      "Promo Buy 3 Get 1 hanya boleh 1 pcs hadiah gratis per transaksi.",
+    );
+  }
+
+  if (!PROMO_B3G1.cabang.includes(cabang)) {
+    throw new Error("Promo Buy 3 Get 1 tidak berlaku di cabang ini.");
+  }
+
+  const [promoRows] = await connection.query(
+    `SELECT p.pro_nomor
+       FROM tpromo p
+       JOIN tpromo_cabang c ON c.pc_nomor = p.pro_nomor
+      WHERE p.pro_nomor = ? AND c.pc_cab = ?
+        AND CURDATE() BETWEEN p.pro_tanggal1 AND p.pro_tanggal2
+      LIMIT 1`,
+    [PROMO_B3G1.proNomor, cabang],
+  );
+  if (promoRows.length === 0) {
+    throw new Error("Promo Buy 3 Get 1 tidak aktif untuk cabang/tanggal ini.");
+  }
+
+  if (!isB3g1EligibleLine(gifts[0])) {
+    throw new Error("Hadiah gratis harus barang COMBED 24S.");
+  }
+
+  const paid = items.filter(
+    (i) =>
+      i.kode && !i.isFreeGift && Number(i.jumlah) > 0 && isB3g1EligibleLine(i),
+  );
+  const paidQty = paid.reduce((sum, i) => sum + Number(i.jumlah), 0);
+  if (paidQty < PROMO_B3G1.minPaidQty) {
+    throw new Error(
+      `Hadiah Buy 3 Get 1 tidak valid: pembelian COMBED 24S baru ${paidQty} pcs (minimal ${PROMO_B3G1.minPaidQty} pcs).`,
+    );
+  }
+
+  const smallest = paid.reduce((min, cur) =>
+    getB3g1SizeRank(cur.ukuran) < getB3g1SizeRank(min.ukuran) ? cur : min,
+  );
+  const smallestUkuran = (smallest.ukuran || "").toUpperCase().trim();
+  const giftUkuran = (gifts[0].ukuran || "").toUpperCase().trim();
+  const giftRank = getB3g1SizeRank(giftUkuran);
+  const smallestRank = getB3g1SizeRank(smallestUkuran);
+  const sizeOk =
+    giftRank === 999 || smallestRank === 999
+      ? giftUkuran === smallestUkuran
+      : giftRank === smallestRank;
+  if (!sizeOk) {
+    throw new Error(
+      `Ukuran hadiah Buy 3 Get 1 harus ${smallestUkuran} (ukuran terkecil yang dibeli).`,
+    );
+  }
+
+  if (paid.some((i) => Number(i.diskonPersen) > 0 || Number(i.diskonRp) > 0)) {
+    throw new Error(
+      "Promo Buy 3 Get 1 tidak bisa digabung dengan Maps Review 5% atau Diskon Member.",
+    );
+  }
+};
+
 // [REVISI] Subtotal pemicu minimal belanja sekarang dari SEMUA barang di
 // keranjang, tidak dibatasi kategori/nama tertentu — konsisten dengan
 // aturan frontend (calcFreeGiftEligibleSubtotal di promoConfig.ts).
@@ -2248,34 +2368,38 @@ const saveData = async (payload, user) => {
     // kalau invoice gagal simpan, slot tidak ikut "terbakar" (rollback otomatis).
     // =========================================================================
     const hasFreeGiftItem = validItems.some((item) => item.isFreeGift);
-    let freeGiftEligibleSubtotal = null;
 
     if (hasFreeGiftItem) {
       const proNomorFreeItem = header.proNomorFreeItem || header.nomorPromo;
-      const rule = FREE_ITEM_PROMO_RULES[proNomorFreeItem];
-      if (rule) {
-        freeGiftEligibleSubtotal = calcFreeGiftEligibleSubtotal(validItems);
+      if (!proNomorFreeItem) {
+        throw new Error(
+          "Item hadiah gratis terdeteksi tapi nomor promo tidak dikirim dari frontend.",
+        );
       }
-    }
 
-    for (const item of validItems) {
-      if (item.isFreeGift) {
-        const proNomorFreeItem = header.proNomorFreeItem || header.nomorPromo;
-        if (!proNomorFreeItem) {
-          throw new Error(
-            "Item hadiah gratis terdeteksi tapi nomor promo tidak dikirim dari frontend.",
+      if (proNomorFreeItem === PROMO_B3G1.proNomor) {
+        // Anniversary Buy 3 Get 1 — validasi aturan saja, tanpa tracker/kuota
+        await validateB3g1FreeGift(connection, validItems, header.gudang?.kode);
+      } else {
+        // Grand Opening K12 — tracker + kuota 100 + 1 per customer
+        const rule = FREE_ITEM_PROMO_RULES[proNomorFreeItem];
+        const freeGiftEligibleSubtotal = rule
+          ? calcFreeGiftEligibleSubtotal(validItems)
+          : null;
+
+        for (const item of validItems) {
+          if (!item.isFreeGift) continue;
+          await reserveFreeItemSlot(
+            connection,
+            proNomorFreeItem,
+            header.customer.kode,
+            invNomor,
+            item.kode,
+            header.customer.telp || "",
+            header.customer.nama || "",
+            freeGiftEligibleSubtotal,
           );
         }
-        await reserveFreeItemSlot(
-          connection,
-          proNomorFreeItem,
-          header.customer.kode,
-          invNomor,
-          item.kode,
-          header.customer.telp || "",
-          header.customer.nama || "",
-          freeGiftEligibleSubtotal,
-        );
       }
     }
 
