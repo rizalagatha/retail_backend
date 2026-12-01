@@ -6,17 +6,12 @@ const {
   checkPermission,
 } = require("../middleware/authMiddleware");
 
-const MENU_ID = "509";
-
-// Existing route for the main report
 router.get(
   "/",
   verifyToken,
-  checkPermission(MENU_ID, "view"),
+  checkPermission("509", "view"),
   controller.getList,
 );
-
-// New route for the dynamic branch options
 router.get(
   "/dynamic-cabang-options",
   verifyToken,

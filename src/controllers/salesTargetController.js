@@ -2,36 +2,38 @@ const service = require("../services/salesTargetService");
 
 const getList = async (req, res) => {
   try {
-    const tahun = Number(req.query.tahun);
-    const bulanDari = Number(req.query.bulanDari ?? req.query.bulan);
-    const bulanSampai = Number(req.query.bulanSampai ?? req.query.bulan);
+    const tahun = parseInt(req.query.tahun, 10);
+    const bulanDari = parseInt(req.query.bulanDari ?? req.query.bulan, 10);
+    const bulanSampai = parseInt(req.query.bulanSampai ?? req.query.bulan, 10);
 
-    const validBulan = (b) => Number.isInteger(b) && b >= 1 && b <= 12;
-    if (!tahun || !bulanDari || !bulanSampai) {
-      return res.status(400).json({
-        message: "Parameter tahun, bulanDari, dan bulanSampai diperlukan.",
-      });
+    if (!Number.isInteger(tahun)) {
+      return res.status(400).json({ message: "Parameter tahun tidak valid." });
     }
     if (
-      !Number.isInteger(tahun) ||
-      !validBulan(bulanDari) ||
-      !validBulan(bulanSampai)
+      !Number.isInteger(bulanDari) ||
+      !Number.isInteger(bulanSampai) ||
+      bulanDari < 1 ||
+      bulanDari > 12 ||
+      bulanSampai < 1 ||
+      bulanSampai > 12
     ) {
       return res
         .status(400)
-        .json({ message: "Parameter tahun atau bulan tidak valid." });
+        .json({ message: "Parameter bulan harus antara 1 sampai 12." });
     }
     if (bulanDari > bulanSampai) {
-      return res.status(400).json({
-        message: "Bulan 'Dari' tidak boleh lebih besar dari bulan 'Sampai'.",
-      });
+      return res
+        .status(400)
+        .json({
+          message: "Bulan awal tidak boleh lebih besar dari bulan akhir.",
+        });
     }
 
     const data = await service.getList({ tahun, bulanDari, bulanSampai });
     res.json(data);
   } catch (error) {
-    console.error("Error in getList controller for Sales vs Target:", error);
-    res.status(500).json({ message: error.message });
+    console.error("Error getting sales vs target list:", error);
+    res.status(500).json({ message: "Gagal mengambil data laporan." });
   }
 };
 
@@ -40,7 +42,8 @@ const getDynamicCabangOptions = async (req, res) => {
     const data = await service.getDynamicCabangOptions(req.query, req.user);
     res.json(data);
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    console.error("Error getting dynamic cabang options:", error);
+    res.status(500).json({ message: "Gagal mengambil data cabang." });
   }
 };
 
