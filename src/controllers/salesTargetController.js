@@ -8,11 +8,9 @@ const getList = async (req, res) => {
 
     const validBulan = (b) => Number.isInteger(b) && b >= 1 && b <= 12;
     if (!tahun || !bulanDari || !bulanSampai) {
-      return res
-        .status(400)
-        .json({
-          message: "Parameter tahun, bulanDari, dan bulanSampai diperlukan.",
-        });
+      return res.status(400).json({
+        message: "Parameter tahun, bulanDari, dan bulanSampai diperlukan.",
+      });
     }
     if (
       !Number.isInteger(tahun) ||
@@ -24,17 +22,24 @@ const getList = async (req, res) => {
         .json({ message: "Parameter tahun atau bulan tidak valid." });
     }
     if (bulanDari > bulanSampai) {
-      return res
-        .status(400)
-        .json({
-          message: "Bulan 'Dari' tidak boleh lebih besar dari bulan 'Sampai'.",
-        });
+      return res.status(400).json({
+        message: "Bulan 'Dari' tidak boleh lebih besar dari bulan 'Sampai'.",
+      });
     }
 
     const data = await service.getList({ tahun, bulanDari, bulanSampai });
     res.json(data);
   } catch (error) {
     console.error("Error in getList controller for Sales vs Target:", error);
+    res.status(500).json({ message: error.message });
+  }
+};
+
+const getDynamicCabangOptions = async (req, res) => {
+  try {
+    const data = await service.getDynamicCabangOptions(req.query, req.user);
+    res.json(data);
+  } catch (error) {
     res.status(500).json({ message: error.message });
   }
 };
