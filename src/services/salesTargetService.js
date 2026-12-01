@@ -1,8 +1,8 @@
 const pool = require("../config/database");
 
-const getList = async (filters) => {
-  const { tahun, bulan } = filters;
-
+// Rentang bulan: bulanDari s.d bulanSampai (1-12) pada tahun yang sama.
+// Satu bulan = bulanDari === bulanSampai.
+const getList = async ({ tahun, bulanDari, bulanSampai }) => {
   const query = `
         WITH 
         -- [BASE 1] Penjualan Bersih (Disinkronkan 100% dengan Laporan Monitoring)
@@ -80,34 +80,43 @@ const getList = async (filters) => {
         -- MAPPING LOGIKA (A, B, C, D, E, F, G)
         -- =========================================================
 
-        -- A: Bulan Ini (Actual)
+        -- A: Periode Dipilih (Actual) = total bulanDari s.d bulanSampai
         Data_A AS (
-            SELECT cabang, jumlah, nominal FROM V_Nominal_Agg WHERE tahun = ? AND bulan = ?
+            SELECT cabang, SUM(jumlah) AS jumlah, SUM(nominal) AS nominal
+            FROM V_Nominal_Agg
+            WHERE tahun = ? AND bulan BETWEEN ? AND ?
+            GROUP BY cabang
         ),
-        -- B: Target Bulan Ini
+        -- B: Target Periode Dipilih = jumlah target bulanan
         Data_B AS (
-            SELECT cabang, target FROM TargetData WHERE tahun = ? AND bulan = ?
+            SELECT cabang, SUM(target) AS target
+            FROM TargetData
+            WHERE tahun = ? AND bulan BETWEEN ? AND ?
+            GROUP BY cabang
         ),
-        -- C: Bulan Lalu (Actual)
+        -- C: Bulan Lalu (Actual) = bulan sebelum bulanDari (bermakna untuk satu bulan)
         Data_C AS (
             SELECT cabang, jumlah, nominal FROM V_Nominal_Agg 
             WHERE (tahun = ? AND bulan = ? - 1) OR (tahun = ? - 1 AND bulan = 12 AND ? = 1)
         ),
-        -- D: Kumulatif s.d Bulan Ini (Actual)
+        -- D: Kumulatif Januari s.d bulanSampai (Actual)
         Data_D AS (
             SELECT cabang, SUM(nominal) as nominal 
             FROM V_Nominal_Agg WHERE tahun = ? AND bulan <= ? 
             GROUP BY cabang
         ),
-        -- E: Target Kumulatif s.d Bulan Ini
+        -- E: Target Kumulatif Januari s.d bulanSampai
         Data_E AS (
             SELECT cabang, SUM(target) as target 
             FROM TargetData WHERE tahun = ? AND bulan <= ? 
             GROUP BY cabang
         ),
-        -- F: Bulan Ini Tahun Lalu (Actual)
+        -- F: Periode Sama Tahun Lalu (Actual)
         Data_F AS (
-            SELECT cabang, nominal FROM V_Nominal_Agg WHERE tahun = ? - 1 AND bulan = ?
+            SELECT cabang, SUM(nominal) AS nominal
+            FROM V_Nominal_Agg
+            WHERE tahun = ? - 1 AND bulan BETWEEN ? AND ?
+            GROUP BY cabang
         ),
         -- G: Target Akhir Tahun (Full Year Target)
         Data_G AS (
@@ -124,11 +133,14 @@ const getList = async (filters) => {
         -- SELECT FINAL
         SELECT 
             ? AS tahun,
-            ? AS bulan,
+            ? AS bulan_dari,
+            ? AS bulan_sampai,
+            ? AS bulan, -- kompatibilitas: sama dengan bulan_sampai
+
             ab.cabang AS kode_cabang,
             ab.gdg_nama AS nama_cabang,
 
-            -- A & B (Bulan Ini)
+            -- A & B (Periode Dipilih)
             IFNULL(a.jumlah, 0) AS qty_bulan_ini,
             IFNULL(a.nominal, 0) AS nominal_bulan_ini,
             IFNULL(b.target, 0) AS target_bulan_ini,
@@ -141,7 +153,7 @@ const getList = async (filters) => {
             IFNULL(d.nominal, 0) AS realisasi_kumulatif,
             IFNULL(e.target, 0) AS target_kumulatif,
 
-            -- F (Tahun Lalu)
+            -- F (Periode Sama Tahun Lalu)
             IFNULL(f.nominal, 0) AS realisasi_bulan_ini_thn_lalu,
 
             -- G (Akhir Tahun)
@@ -169,22 +181,27 @@ const getList = async (filters) => {
 
   const params = [
     tahun,
-    bulan, // Params A
+    bulanDari,
+    bulanSampai, // A
     tahun,
-    bulan, // Params B
+    bulanDari,
+    bulanSampai, // B
     tahun,
-    bulan,
+    bulanDari,
     tahun,
-    bulan, // Params C
+    bulanDari, // C
     tahun,
-    bulan, // Params D
+    bulanSampai, // D
     tahun,
-    bulan, // Params E
+    bulanSampai, // E
     tahun,
-    bulan, // Params F
-    tahun, // Params G
+    bulanDari,
+    bulanSampai, // F
+    tahun, // G
     tahun,
-    bulan, // Select Constants
+    bulanDari,
+    bulanSampai,
+    bulanSampai, // SELECT: tahun, bulan_dari, bulan_sampai, bulan
   ];
 
   const [rows] = await pool.query(query, params);

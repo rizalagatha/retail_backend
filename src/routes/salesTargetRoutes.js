@@ -23,12 +23,4 @@ router.get(
   controller.getDynamicCabangOptions,
 );
 
-// BARU: ringkasan grand total untuk rentang bulan (khusus export)
-router.get(
-  "/range-summary",
-  verifyToken,
-  checkPermission(MENU_ID, "view"),
-  controller.getRangeSummary,
-);
-
 module.exports = router;

@@ -2,34 +2,11 @@ const service = require("../services/salesTargetService");
 
 const getList = async (req, res) => {
   try {
-    // Check for required filters from the frontend
-    if (!req.query.tahun || !req.query.bulan) {
-      return res
-        .status(400)
-        .json({ message: "Parameter tahun dan bulan diperlukan." });
-    }
-    const data = await service.getList(req.query);
-    res.json(data);
-  } catch (error) {
-    console.error("Error in getList controller for Sales vs Target:", error);
-    res.status(500).json({ message: error.message });
-  }
-};
+    const tahun = Number(req.query.tahun);
+    const bulanDari = Number(req.query.bulanDari ?? req.query.bulan);
+    const bulanSampai = Number(req.query.bulanSampai ?? req.query.bulan);
 
-const getDynamicCabangOptions = async (req, res) => {
-  try {
-    const data = await service.getDynamicCabangOptions(req.query, req.user);
-    res.json(data);
-  } catch (error) {
-    res.status(500).json({ message: error.message });
-  }
-};
-
-// BARU
-const getRangeSummary = async (req, res) => {
-  try {
-    const { tahun, bulanDari, bulanSampai } = req.query;
-
+    const validBulan = (b) => Number.isInteger(b) && b >= 1 && b <= 12;
     if (!tahun || !bulanDari || !bulanSampai) {
       return res
         .status(400)
@@ -37,8 +14,16 @@ const getRangeSummary = async (req, res) => {
           message: "Parameter tahun, bulanDari, dan bulanSampai diperlukan.",
         });
     }
-
-    if (Number(bulanDari) > Number(bulanSampai)) {
+    if (
+      !Number.isInteger(tahun) ||
+      !validBulan(bulanDari) ||
+      !validBulan(bulanSampai)
+    ) {
+      return res
+        .status(400)
+        .json({ message: "Parameter tahun atau bulan tidak valid." });
+    }
+    if (bulanDari > bulanSampai) {
       return res
         .status(400)
         .json({
@@ -46,13 +31,10 @@ const getRangeSummary = async (req, res) => {
         });
     }
 
-    const data = await service.getRangeSummary(req.query);
+    const data = await service.getList({ tahun, bulanDari, bulanSampai });
     res.json(data);
   } catch (error) {
-    console.error(
-      "Error in getRangeSummary controller for Sales vs Target:",
-      error,
-    );
+    console.error("Error in getList controller for Sales vs Target:", error);
     res.status(500).json({ message: error.message });
   }
 };
@@ -60,5 +42,4 @@ const getRangeSummary = async (req, res) => {
 module.exports = {
   getList,
   getDynamicCabangOptions,
-  getRangeSummary, // BARU
 };
