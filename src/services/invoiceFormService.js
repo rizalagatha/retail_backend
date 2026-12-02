@@ -236,6 +236,15 @@ const PROMO_B3G1 = {
   kategoriAllowed: ["REGULER", "SESIONAL"],
 };
 
+// [BARU] Mirror dari frontend promoConfig.ts (PROMO_KF1_SHORTPANT).
+// WAJIB disinkronkan manual kalau berubah.
+const PROMO_KF1 = {
+  proNomor: "PRO-2026-024",
+  cabang: "KF1",
+  minBelanja: 100000,
+  giftKodes: ["2600045", "2600046", "2600047"],
+};
+
 const B3G1_SIZE_ORDER = {
   XS: 1,
   S: 2,
@@ -328,6 +337,87 @@ const validateB3g1FreeGift = async (connection, items, cabang) => {
   if (paid.some((i) => Number(i.diskonPersen) > 0 || Number(i.diskonRp) > 0)) {
     throw new Error(
       "Promo Buy 3 Get 1 tidak bisa digabung dengan Maps Review 5% atau Diskon Member.",
+    );
+  }
+};
+
+/**
+ * Validasi server-side promo Kiddify KF1 (belanja min 100k free 1 Short Pant).
+ * Tanpa tracker/kuota. Dipanggil dalam transaction saveData.
+ */
+const validateKf1FreeGift = async (connection, items, cabang, header) => {
+  const gifts = items.filter((i) => i.isFreeGift);
+  if (gifts.length !== 1 || Number(gifts[0].jumlah) !== 1) {
+    throw new Error(
+      "Promo Free Short Pant hanya boleh 1 pcs hadiah per invoice.",
+    );
+  }
+
+  if (cabang !== PROMO_KF1.cabang) {
+    throw new Error("Promo Free Short Pant hanya berlaku di cabang KF1.");
+  }
+
+  const [promoRows] = await connection.query(
+    `SELECT p.pro_nomor
+       FROM tpromo p
+       JOIN tpromo_cabang c ON c.pc_nomor = p.pro_nomor
+      WHERE p.pro_nomor = ? AND c.pc_cab = ?
+        AND CURDATE() BETWEEN p.pro_tanggal1 AND p.pro_tanggal2
+      LIMIT 1`,
+    [PROMO_KF1.proNomor, cabang],
+  );
+  if (promoRows.length === 0) {
+    throw new Error(
+      "Promo Free Short Pant tidak aktif untuk cabang/tanggal ini.",
+    );
+  }
+
+  const gift = gifts[0];
+  if (!PROMO_KF1.giftKodes.includes(String(gift.kode || "").trim())) {
+    throw new Error(
+      "Hadiah gratis harus Short Pant promo (kode 2600045 / 2600046 / 2600047).",
+    );
+  }
+  if (Number(gift.harga) !== 0) {
+    throw new Error("Harga hadiah Short Pant harus Rp0.");
+  }
+
+  const paid = items.filter(
+    (i) => i.kode && !i.isFreeGift && Number(i.jumlah) > 0,
+  );
+  const subtotal = paid.reduce(
+    (sum, i) => sum + (Number(i.harga) || 0) * (Number(i.jumlah) || 0),
+    0,
+  );
+  if (subtotal < PROMO_KF1.minBelanja) {
+    throw new Error(
+      `Hadiah Short Pant tidak valid: total belanja Rp${subtotal.toLocaleString("id-ID")} (minimal Rp${PROMO_KF1.minBelanja.toLocaleString("id-ID")}).`,
+    );
+  }
+
+  if (
+    paid.some((i) => Number(i.diskonPersen) > 0 || Number(i.diskonRp) > 0) ||
+    Number(header?.diskonPersen2) > 0
+  ) {
+    throw new Error(
+      "Promo Free Short Pant tidak bisa digabung dengan Maps Review 5% atau Diskon Member.",
+    );
+  }
+
+  // Stok hadiah harus ada (kode+ukuran yang sama dengan baris lain ikut dihitung)
+  const [stokRows] = await connection.query(
+    `SELECT IFNULL(SUM(mst_stok_in - mst_stok_out), 0) AS stok
+       FROM tmasterstok
+      WHERE mst_aktif = 'Y' AND mst_cab = ?
+        AND mst_brg_kode = ? AND mst_ukuran = ?`,
+    [cabang, gift.kode, gift.ukuran],
+  );
+  const qtyDiInvoice = items
+    .filter((i) => i.kode === gift.kode && i.ukuran === gift.ukuran)
+    .reduce((sum, i) => sum + Number(i.jumlah || 0), 0);
+  if (Number(stokRows[0]?.stok || 0) < qtyDiInvoice) {
+    throw new Error(
+      `Stok hadiah Short Pant (${gift.kode} ukuran ${gift.ukuran}) tidak mencukupi.`,
     );
   }
 };
@@ -2377,7 +2467,15 @@ const saveData = async (payload, user) => {
         );
       }
 
-      if (proNomorFreeItem === PROMO_B3G1.proNomor) {
+      if (proNomorFreeItem === PROMO_KF1.proNomor) {
+        // Kiddify KF1 — Free Short Pant: validasi aturan saja, tanpa tracker/kuota
+        await validateKf1FreeGift(
+          connection,
+          validItems,
+          header.gudang?.kode,
+          header,
+        );
+      } else if (proNomorFreeItem === PROMO_B3G1.proNomor) {
         // Anniversary Buy 3 Get 1 — validasi aturan saja, tanpa tracker/kuota
         await validateB3g1FreeGift(connection, validItems, header.gudang?.kode);
       } else {
