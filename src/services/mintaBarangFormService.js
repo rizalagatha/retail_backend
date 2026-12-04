@@ -783,7 +783,7 @@ const generateAutomasiMintaBarang = async (user) => {
       SELECT cabang_kode 
       FROM tmaster_jadwal_rutin 
       WHERE (kiriman_1 = ? OR kiriman_2 = ?)
-        AND cabang_kode IN ('K01', 'K02', 'K03', 'K05', 'K06', 'K07', 'K08', 'K09', 'K10', 'K11', 'K12')
+        AND cabang_kode IN ('K01', 'K02', 'K03', 'K05', 'K06', 'K07', 'K08', 'K09', 'K10', 'K11', 'K12', 'K13', 'K14', 'K15', 'K16', 'K17', 'K18', 'K19', 'K20', 'K21', 'K22', 'K23', 'K24', 'K25', 'K26', 'K27', 'K28', 'K29', 'K30')
     `,
       [tomorrowDayName, tomorrowDayName],
     );
