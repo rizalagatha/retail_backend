@@ -8,11 +8,20 @@ const getList = async (req, res) => {
       endDate: req.query.endDate,
       cabang: req.query.cabang,
     };
-    const data = await pettyCashService.getList(filters);
+    const data = await pettyCashService.getList(filters, req.user);
     res.json(data);
   } catch (error) {
     console.error("Error getList Petty Cash:", error);
     res.status(500).json({ message: "Terjadi kesalahan pada server." });
+  }
+};
+
+const getExportDetails = async (req, res) => {
+  try {
+    const data = await pettyCashService.getExportDetails(req.query, req.user);
+    res.json(data);
+  } catch (error) {
+    res.status(500).json({ message: error.message });
   }
 };
 
@@ -211,7 +220,8 @@ const closeData = async (req, res) => {
 
 module.exports = {
   getList,
-  submitData, // Jangan lupa di-export
+  getExportDetails,
+  submitData,
   submitKlaimKolektif,
   getDraftsForKlaim,
   accKlaim,

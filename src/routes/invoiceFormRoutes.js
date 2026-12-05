@@ -86,6 +86,12 @@ router.get(
 );
 
 router.get(
+  "/lookup/customer-overdue/:kode",
+  verifyToken,
+  controller.getCustomerOverdue,
+);
+
+router.get(
   "/lookup/free-item-quota",
   verifyToken,
   checkPermission(MENU_ID, "view"),

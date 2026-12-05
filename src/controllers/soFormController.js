@@ -2,6 +2,7 @@ const soFormService = require("../services/soFormService");
 const { format } = require("date-fns");
 const mutasiStokService = require("../services/mutasiStokFormService");
 const invoiceFormService = require("../services/invoiceFormService");
+const offerFormService = require("../services/offerFormService");
 
 const getForEdit = async (req, res) => {
   try {
@@ -219,6 +220,17 @@ const getFreeItemQuota = async (req, res) => {
   }
 };
 
+const getOpenDocs = async (req, res) => {
+  try {
+    const { kode } = req.params;
+    const { exclude } = req.query; // nomor penawaran sumber SO (jangan dihitung sebagai "open lain")
+    const data = await offerFormService.getOpenDocsByCustomer(kode, exclude);
+    res.json(data);
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
 module.exports = {
   getForEdit,
   save,
@@ -238,4 +250,5 @@ module.exports = {
   checkLhkStatus,
   autoMutasiScan,
   getFreeItemQuota,
+  getOpenDocs,
 };

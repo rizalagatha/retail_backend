@@ -1,4 +1,3 @@
-const { get } = require("../routes/invoiceFormRoutes");
 const dashboardService = require("../services/dashboardService");
 const changelogs = require("../config/changelog");
 
@@ -625,7 +624,11 @@ const getWorkSummaryDetail = async (req, res) => {
         ),
       );
     }
-    if (key === "penawaran_belum_follow_up" || key === "penawaran_closing") {
+    if (
+      key === "penawaran_belum_follow_up" ||
+      key === "penawaran_closing" ||
+      key.startsWith("penawaran_close_")
+    ) {
       return res.json(
         await dashboardService.getPenawaranDetailList(
           key,

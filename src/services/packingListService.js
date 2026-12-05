@@ -1,18 +1,32 @@
 const pool = require("../config/database");
 
-/**
- * Mengambil daftar Packing List.
- */
-const getList = async (filters) => {
-  const { startDate, endDate, kodeBarang, cabang, status, search } = filters;
+// KDC & KBS boleh melihat semua cabang tujuan (sama dengan getCabangList)
+const isPrivileged = (user) => ["KDC", "KBS"].includes(user?.cabang);
 
-  const conditions = ["h.pl_tanggal BETWEEN ? AND ?"];
+// Satu sumber filter untuk getList & exportDetails.
+// Alias wajib: h = tpacking_list_hdr
+const buildPackingListFilter = (
+  { startDate, endDate, kodeBarang, cabang, status, search },
+  user,
+) => {
+  // Predikat tanggal aman untuk DATE maupun DATETIME
+  const conditions = [
+    "h.pl_tanggal >= ?",
+    "h.pl_tanggal < DATE_ADD(?, INTERVAL 1 DAY)",
+  ];
   const params = [startDate, endDate];
 
-  // Filter Cabang Tujuan (Store)
-  if (cabang && cabang !== "KDC" && cabang !== "ALL") {
+  // Cabang Tujuan (Store)
+  if (isPrivileged(user)) {
+    // Perilaku lama: kosong / ALL / KDC = semua tujuan
+    if (cabang && cabang !== "KDC" && cabang !== "ALL") {
+      conditions.push("h.pl_cab_tujuan = ?");
+      params.push(cabang);
+    }
+  } else {
+    // Selain KDC/KBS dipaksa ke cabangnya sendiri; kosong => tidak ada hasil
     conditions.push("h.pl_cab_tujuan = ?");
-    params.push(cabang);
+    params.push(user?.cabang ?? "");
   }
 
   // Filter status di level DB (O = Open, C = Closed)
@@ -41,6 +55,15 @@ const getList = async (filters) => {
     );
   }
 
+  return { where: conditions.join("\n      AND "), params };
+};
+
+/**
+ * Mengambil daftar Packing List.
+ */
+const getList = async (filters, user) => {
+  const { where, params } = buildPackingListFilter(filters, user);
+
   const query = `
     SELECT 
         h.pl_nomor AS Nomor,
@@ -64,7 +87,7 @@ const getList = async (filters) => {
     LEFT JOIN tgudang g ON g.gdg_kode = h.pl_cab_tujuan
     LEFT JOIN tdc_sj_hdr sj ON sj.sj_nomor = h.pl_sj_nomor
     LEFT JOIN tmintabarang_hdr m ON m.mt_nomor = h.pl_mt_nomor
-    WHERE ${conditions.join("\n      AND ")}
+    WHERE ${where}
     ORDER BY h.pl_tanggal DESC, h.pl_nomor DESC
   `;
 
@@ -75,7 +98,16 @@ const getList = async (filters) => {
 /**
  * Mengambil detail item untuk accordion/expand.
  */
-const getDetails = async (nomor) => {
+const getDetails = async (nomor, user) => {
+  const conditions = ["d.pld_nomor = ?"];
+  const params = [nomor];
+
+  // Selain KDC/KBS hanya boleh melihat PL yang ditujukan ke cabangnya
+  if (!isPrivileged(user)) {
+    conditions.push("h.pl_cab_tujuan = ?");
+    params.push(user?.cabang ?? "");
+  }
+
   const query = `
     SELECT 
         d.pld_kode AS Kode,
@@ -83,11 +115,12 @@ const getDetails = async (nomor) => {
         d.pld_ukuran AS Ukuran,
         d.pld_jumlah AS Jumlah
     FROM tpacking_list_dtl d
+    JOIN tpacking_list_hdr h ON h.pl_nomor = d.pld_nomor
     LEFT JOIN tbarangdc a ON a.brg_kode = d.pld_kode
-    WHERE d.pld_nomor = ?
+    WHERE ${conditions.join(" AND ")}
     ORDER BY d.pld_kode, d.pld_ukuran;
   `;
-  const [rows] = await pool.query(query, [nomor]);
+  const [rows] = await pool.query(query, params);
   return rows;
 };
 
@@ -132,57 +165,45 @@ const remove = async (nomor) => {
 };
 
 /**
- * Export data detail untuk Excel.
+ * Export data detail untuk Excel: dokumen dari getList (filter, urutan, dan
+ * kolom identik dengan halaman), lalu baris barang dengan satu query ringan.
  */
-const exportDetails = async (filters) => {
-  const { startDate, endDate, kodeBarang, cabang } = filters;
-  const startDateTime = startDate ? `${startDate} 00:00:00` : null;
-  const endDateTime = endDate ? `${endDate} 23:59:59` : null;
+const exportDetails = async (filters, user) => {
+  const headers = await getList(filters, user);
+  if (headers.length === 0) return [];
 
-  let params = [startDateTime, endDateTime];
-  let itemFilter = "";
-  let branchFilter = "";
+  // Bila filter barang aktif, hanya baris barang itu yang diexport
+  const kode = filters.kodeBarang || null;
 
-  if (cabang && cabang !== "KDC" && cabang !== "ALL") {
-    branchFilter = "AND h.pl_cab_tujuan = ?";
-    params.push(cabang);
+  const [lines] = await pool.query(
+    `SELECT
+        d.pld_nomor AS Nomor,
+        d.pld_kode AS Kode,
+        TRIM(CONCAT(a.brg_jeniskaos, " ", a.brg_tipe, " ", a.brg_lengan, " ", a.brg_jeniskain, " ", a.brg_warna)) AS NamaBarang,
+        d.pld_ukuran AS Ukuran,
+        d.pld_jumlah AS Jumlah
+     FROM tpacking_list_dtl d
+     LEFT JOIN tbarangdc a ON a.brg_kode = d.pld_kode
+     WHERE d.pld_nomor IN (?)
+       AND (? IS NULL OR d.pld_kode = ?)
+     ORDER BY d.pld_nomor, d.pld_kode, d.pld_ukuran`,
+    [headers.map((h) => h.Nomor), kode, kode],
+  );
+
+  const byDoc = new Map();
+  for (const line of lines) {
+    if (!byDoc.has(line.Nomor)) byDoc.set(line.Nomor, []);
+    byDoc.get(line.Nomor).push(line);
   }
 
-  if (kodeBarang) {
-    itemFilter = "AND d.pld_kode = ?";
-    params.push(kodeBarang);
+  // Urutan dokumen mengikuti getList
+  const result = [];
+  for (const h of headers) {
+    for (const line of byDoc.get(h.Nomor) ?? []) {
+      result.push({ ...h, ...line });
+    }
   }
-
-  const query = `
-    SELECT 
-      h.pl_nomor AS "No. Packing List",
-      DATE_FORMAT(h.pl_tanggal, "%Y-%m-%d") AS "Tanggal",
-      LEFT(h.pl_nomor, 3) AS "Cabang Asal",
-      h.pl_cab_tujuan AS "Kode Store",
-      g.gdg_nama AS "Nama Store",
-      h.pl_mt_nomor AS "No. Minta Barang",
-      IF(h.pl_status='C', 'CLOSE', 'OPEN') AS "Status",
-      h.pl_sj_nomor AS "No. SJ Final",
-      
-      d.pld_kode AS "Kode Barang",
-      TRIM(CONCAT(a.brg_jeniskaos, " ", a.brg_tipe, " ", a.brg_lengan, " ", a.brg_jeniskain, " ", a.brg_warna)) AS "Nama Barang",
-      d.pld_ukuran AS "Ukuran",
-      d.pld_jumlah AS "Jumlah"
-
-    FROM tpacking_list_hdr h
-    INNER JOIN tpacking_list_dtl d ON d.pld_nomor = h.pl_nomor
-    LEFT JOIN tgudang g ON g.gdg_kode = h.pl_cab_tujuan
-    LEFT JOIN tbarangdc a ON a.brg_kode = d.pld_kode
-    
-    WHERE h.pl_tanggal >= ? AND h.pl_tanggal <= ?
-      ${branchFilter}
-      ${itemFilter}
-      
-    ORDER BY h.pl_tanggal DESC, h.pl_nomor DESC, d.pld_kode ASC
-  `;
-
-  const [rows] = await pool.query(query, params);
-  return rows;
+  return result;
 };
 
 // Ambil list cabang untuk filter (reuse logic existing SJ)

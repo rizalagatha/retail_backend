@@ -85,6 +85,7 @@ const authorizationController = {
           "MUTASI_KIRIM",
           "REFUND",
           "PROFORMA",
+          "OVERDUE_90",
         ];
 
         // JIKA transaksi termasuk level Manager, tapi yang approve beralamat selain KDC -> BLOKIR!

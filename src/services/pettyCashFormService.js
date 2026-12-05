@@ -2,7 +2,6 @@ const fs = require("fs");
 const path = require("path");
 const pool = require("../config/database");
 const { format } = require("date-fns");
-const { get } = require("http");
 
 const generateIdRec = (cab, type) => {
   const timestamp = format(new Date(), "yyyyMMddHHmmssSSS");
@@ -45,53 +44,146 @@ const getCurrentSaldo = async (cabang, excludeNomor, conn) => {
   return parseFloat(rows[0].saldo_aktif);
 };
 
+const errorForbidden = (message) => {
+  const err = new Error(message);
+  err.status = 403;
+  return err;
+};
+
+// Status yang masih boleh diubah toko. Asumsi: REJECTED boleh diperbaiki lalu diajukan ulang.
+const STATUS_BISA_DIUBAH = ["DRAFT", "REJECTED"];
+
+const isKategoriPengiriman = (kategori) =>
+  String(kategori || "")
+    .toUpperCase()
+    .includes("PENGIRIMAN");
+
+// Dokumen hanya boleh diakses cabang pemiliknya atau pusat (KDC)
+const assertAksesDokumen = async (nomor, user) => {
+  const [rows] = await pool.query(
+    "SELECT pc_cab FROM tpettycash_hdr WHERE pc_nomor = ?",
+    [nomor],
+  );
+  if (rows.length === 0) throw new Error("Data tidak ditemukan");
+  if (user.cabang !== "KDC" && user.cabang !== rows[0].pc_cab) {
+    throw errorForbidden(
+      `Anda tidak berhak mengakses dokumen milik cabang ${rows[0].pc_cab}.`,
+    );
+  }
+};
+
+// Baris kategori Pengiriman wajib mereferensikan invoice atau mutasi kirim
+// milik cabang user. Dicek sebelum ada yang ditulis ke DB / dipindah file.
+const validateReferensiPengiriman = async (conn, details, cabang) => {
+  for (let i = 0; i < details.length; i++) {
+    const item = details[i];
+    if (!isKategoriPengiriman(item.kategori)) continue;
+
+    const baris = i + 1;
+    const nomorRef = String(item.refNomor || "").trim();
+    if (!item.refJenis || !nomorRef) {
+      throw new Error(
+        `Baris ${baris}: kategori Pengiriman wajib mereferensikan nomor invoice atau mutasi kirim.`,
+      );
+    }
+
+    let sql;
+    if (item.refJenis === "INVOICE") {
+      sql =
+        "SELECT 1 FROM tinv_hdr WHERE inv_nomor = ? AND inv_cab = ? AND inv_sts_pro <> 2 LIMIT 1";
+    } else if (item.refJenis === "MUTASI_KIRIM") {
+      sql =
+        "SELECT 1 FROM tmsk_hdr WHERE msk_nomor = ? AND msk_cab = ? LIMIT 1";
+    } else {
+      throw new Error(`Baris ${baris}: jenis referensi tidak valid.`);
+    }
+
+    const [rows] = await conn.query(sql, [nomorRef, cabang]);
+    if (rows.length === 0) {
+      throw new Error(
+        `Baris ${baris}: ${nomorRef} tidak ditemukan di cabang ${cabang}.`,
+      );
+    }
+  }
+};
+
 const saveData = async (data, files, user) => {
   const { header, details, isEditMode } = data;
 
   const parsedHeader = JSON.parse(header);
   const parsedDetails = JSON.parse(details);
 
+  // FormData mengirim boolean sebagai string; "false" bernilai truthy kalau tidak dinormalisasi
+  const isEdit = String(isEditMode) === "true" && !!parsedHeader.nomor;
+
   const connection = await pool.getConnection();
   try {
     await connection.beginTransaction();
 
-    let nomor = parsedHeader.nomor;
-    let idrecHdr = parsedHeader.idrec;
+    let nomor = isEdit ? parsedHeader.nomor : "";
+    let modalTersimpan = 0;
+
+    // Mode edit: dokumen harus milik cabang user (tidak ada pengecualian KDC,
+    // karena saldo dihitung dari cabang user yang menyimpan)
+    if (isEdit) {
+      const [existing] = await connection.query(
+        "SELECT pc_cab, pc_modal, pc_status FROM tpettycash_hdr WHERE pc_nomor = ? FOR UPDATE",
+        [nomor],
+      );
+      if (existing.length === 0) {
+        throw new Error("Laporan Petty Cash tidak ditemukan.");
+      }
+      if (existing[0].pc_cab !== user.cabang) {
+        throw errorForbidden(
+          `Anda tidak berhak mengubah laporan milik cabang ${existing[0].pc_cab}.`,
+        );
+      }
+      const status = existing[0].pc_status || "DRAFT";
+      if (!STATUS_BISA_DIUBAH.includes(status)) {
+        throw new Error(`Laporan berstatus ${status}, tidak bisa diubah.`);
+      }
+      modalTersimpan = parseFloat(existing[0].pc_modal || 0);
+    }
+
+    await validateReferensiPengiriman(connection, parsedDetails, user.cabang);
 
     // Hitung saldo dengan MENGABAIKAN mutasi dokumen ini
     let saldoBerjalan = await getCurrentSaldo(user.cabang, nomor, connection);
 
-    // [PERBAIKAN KUNCI]: Cek apakah ada override limit manual di database saat Edit!
-    if (isEditMode && nomor) {
-      const [existingHdr] = await connection.query(
-        "SELECT pc_modal FROM tpettycash_hdr WHERE pc_nomor = ?",
-        [nomor],
-      );
-      if (existingHdr.length > 0) {
-        const dbModal = parseFloat(existingHdr[0].pc_modal || 0);
-        // Jika modal di DB lebih besar dari hitungan 1 juta, gunakan modal dari DB!
-        if (dbModal > saldoBerjalan) {
-          saldoBerjalan = dbModal;
-        }
-      }
+    // Hormati override limit manual di database saat Edit
+    if (isEdit && modalTersimpan > saldoBerjalan) {
+      saldoBerjalan = modalTersimpan;
     }
 
-    const nominalTerpakai = parseFloat(parsedHeader.terpakai);
-    const sisaSaldoSetelahIni = saldoBerjalan - nominalTerpakai;
+    // Total dihitung dari detail di server, bukan dari angka kiriman client
+    if (!Array.isArray(parsedDetails) || parsedDetails.length === 0) {
+      throw new Error("Minimal harus ada 1 transaksi pengeluaran.");
+    }
+    let nominalTerpakai = 0;
+    parsedDetails.forEach((item, i) => {
+      const nominal = Number(item.nominal);
+      if (!Number.isFinite(nominal) || nominal <= 0) {
+        throw new Error(`Baris ${i + 1}: nominal harus lebih dari 0.`);
+      }
+      nominalTerpakai += nominal;
+    });
 
-    // =========================================================
-    // [BARU] AMBIL SESI KASIR AKTIF
-    // =========================================================
+    const sisaSaldoSetelahIni = saldoBerjalan - nominalTerpakai;
+    if (sisaSaldoSetelahIni < 0) {
+      throw new Error(
+        "Saldo PC tidak boleh minus! Total pengeluaran melebihi Modal.",
+      );
+    }
+
     const [sesiRows] = await connection.query(
       "SELECT sesi_id FROM tkasir_sesi WHERE cabang = ? AND status IN ('OPEN', 'PAUSED') ORDER BY waktu_buka DESC LIMIT 1",
       [user.cabang],
     );
     const activeSesiId = sesiRows.length > 0 ? sesiRows[0].sesi_id : null;
-    // =========================================================
 
-    if (!isEditMode || !nomor) {
+    if (!isEdit) {
       nomor = await generateNomor(user.cabang, connection);
-      idrecHdr = generateIdRec(user.cabang, "PCH");
+      const idrecHdr = generateIdRec(user.cabang, "PCH");
 
       const sqlHdr = `
         INSERT INTO tpettycash_hdr (
@@ -104,7 +196,7 @@ const saveData = async (data, files, user) => {
         nomor,
         parsedHeader.tanggal,
         user.cabang,
-        activeSesiId, // <--- Sesi ID masuk sini
+        activeSesiId,
         saldoBerjalan,
         nominalTerpakai,
         sisaSaldoSetelahIni,
@@ -123,11 +215,10 @@ const saveData = async (data, files, user) => {
         ],
       );
     } else {
-      // [UPDATE DATABASE DENGAN ANGKA MODAL YANG SEHAT]
       const sqlHdr = `UPDATE tpettycash_hdr SET pc_tanggal = ?, pc_modal = ?, pc_total_terpakai = ?, pc_saldo = ?, pc_ket = ?, user_modified = ?, date_modified = NOW() WHERE pc_nomor = ?`;
       await connection.query(sqlHdr, [
         parsedHeader.tanggal,
-        saldoBerjalan, // Modal akan pakai yang sudah di-override (jika ada)
+        saldoBerjalan,
         nominalTerpakai,
         sisaSaldoSetelahIni,
         parsedHeader.keterangan,
@@ -178,11 +269,16 @@ const saveData = async (data, files, user) => {
       const finalFilesString =
         fileNames.length > 0 ? fileNames.join(",") : null;
 
+      // Referensi hanya disimpan untuk kategori Pengiriman
+      const pengiriman = isKategoriPengiriman(item.kategori);
+      const refJenis = pengiriman ? item.refJenis : null;
+      const refNomor = pengiriman ? String(item.refNomor).trim() : null;
+
       const idrecDtl = generateIdRec(user.cabang, "PCD");
       const sqlDtl = `
         INSERT INTO tpettycash_dtl 
-        (pcd_idrec, pcd_nomor, pcd_tanggal, pcd_pcv, pcd_keterangan, pcd_no_transaksi, pcd_kategori, pcd_nominal, pcd_file, pcd_nourut)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (pcd_idrec, pcd_nomor, pcd_tanggal, pcd_pcv, pcd_keterangan, pcd_no_transaksi, pcd_ref_jenis, pcd_ref_nomor, pcd_kategori, pcd_nominal, pcd_file, pcd_nourut)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `;
       await connection.query(sqlDtl, [
         idrecDtl,
@@ -191,6 +287,8 @@ const saveData = async (data, files, user) => {
         item.pcv,
         item.keterangan,
         item.no_transaksi || null,
+        refJenis,
+        refNomor,
         item.kategori,
         item.nominal,
         finalFilesString,
@@ -274,6 +372,9 @@ const getDetail = async (nomor) => {
       pcd_kategori, 
       pcd_keterangan, 
       pcd_no_transaksi,
+      pcd_ref_jenis,
+      pcd_ref_nomor,
+      pcd_nominal,
       pcd_nominal, 
       pcd_file 
     FROM tpettycash_dtl 
@@ -378,6 +479,36 @@ const getPrintData = async (nomor) => {
   return { header, details };
 };
 
+// Lookup referensi untuk kategori Pengiriman: terkunci ke cabang user.
+// Modal memfilter di sisi client, jadi dibatasi 500 data terbaru.
+const lookupInvoice = async (cabang) => {
+  const [rows] = await pool.query(
+    `SELECT h.inv_nomor AS Nomor, h.inv_tanggal AS Tanggal, h.inv_nomor_so AS NomorSo,
+            h.inv_cus_kode AS KdCus, c.cus_nama AS Customer
+     FROM tinv_hdr h
+     LEFT JOIN tcustomer c ON c.cus_kode = h.inv_cus_kode
+     WHERE h.inv_cab = ? AND h.inv_sts_pro <> 2
+     ORDER BY h.inv_tanggal DESC, h.inv_nomor DESC
+     LIMIT 500`,
+    [cabang],
+  );
+  return rows;
+};
+
+const lookupMutasiKirim = async (cabang) => {
+  const [rows] = await pool.query(
+    `SELECT h.msk_nomor AS nomor, h.msk_tanggal AS tanggal, h.msk_kecab AS storeTujuan,
+            g.gdg_nama AS namaStoreTujuan, h.msk_ket AS keterangan
+     FROM tmsk_hdr h
+     LEFT JOIN tgudang g ON g.gdg_kode = h.msk_kecab
+     WHERE h.msk_cab = ?
+     ORDER BY h.msk_tanggal DESC, h.msk_nomor DESC
+     LIMIT 500`,
+    [cabang],
+  );
+  return rows;
+};
+
 module.exports = {
   saveData,
   getDetail,
@@ -385,4 +516,7 @@ module.exports = {
   rejectClaim,
   getPrintData,
   getCurrentSaldo,
+  assertAksesDokumen,
+  lookupInvoice,
+  lookupMutasiKirim,
 };

@@ -20,19 +20,20 @@ const storage = multer.diskStorage({
   },
 });
 
+const ALLOWED_EXT = [".jpg", ".jpeg", ".png", ".webp", ".pdf"];
+const ALLOWED_MIME = [
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "application/pdf",
+];
+
 const fileFilter = (req, file, cb) => {
-  // [PERBAIKAN 1] Izinkan file gambar ATAU PDF
-  if (
-    file.mimetype.startsWith("image/") ||
-    file.mimetype === "application/pdf"
-  ) {
-    cb(null, true);
-  } else {
-    cb(
-      new Error("File harus berupa gambar (JPG, PNG) atau dokumen PDF."),
-      false,
-    );
+  const ext = path.extname(file.originalname).toLowerCase();
+  if (ALLOWED_EXT.includes(ext) && ALLOWED_MIME.includes(file.mimetype)) {
+    return cb(null, true);
   }
+  cb(new Error("File harus berupa gambar (JPG, PNG, WEBP) atau PDF."), false);
 };
 
 const upload = multer({

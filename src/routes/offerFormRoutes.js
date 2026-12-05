@@ -43,6 +43,13 @@ router.get(
   offerFormController.getCustomerDetails,
 );
 
+router.get(
+  "/open-docs/:kode",
+  verifyToken,
+  checkAccessPermission,
+  offerFormController.getOpenDocs,
+);
+
 // POST /api/offer-form/save -> Menyimpan data penawaran baru
 router.post(
   "/save",

@@ -507,6 +507,26 @@ const getCustomerDebt = async (req, res) => {
   }
 };
 
+const getCustomerOverdue = async (req, res) => {
+  try {
+    const kode = String(req.params.kode || "").trim();
+    if (!kode) {
+      return res.status(400).json({ message: "Kode customer wajib diisi." });
+    }
+    const exclude = String(req.query.nomor || "").trim();
+    const invoices = await service.getOverdueInvoices(kode, exclude);
+    const applies = req.user.cabang === service.OVERDUE_LOCK_CABANG;
+    res.json({
+      customerKode: kode,
+      days: service.OVERDUE_LOCK_DAYS,
+      locked: applies && invoices.length > 0,
+      invoices: applies ? invoices : [],
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
 const checkFreeItemQuota = async (req, res) => {
   try {
     const { proNomor, cusKode } = req.query;
@@ -610,6 +630,7 @@ module.exports = {
   searchSj,
   getSjDetails,
   getCustomerDebt,
+  getCustomerOverdue,
   checkFreeItemQuota,
   getTierDiskonByPromo,
   uploadReviewProof,

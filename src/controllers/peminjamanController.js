@@ -21,6 +21,15 @@ const getDetails = async (req, res) => {
   }
 };
 
+const getExportDetails = async (req, res) => {
+  try {
+    const data = await service.getExportDetails(req.query, req.user);
+    res.json(data);
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
 const savePeminjaman = async (req, res) => {
   try {
     const result = await service.savePeminjaman(req.body, req.user);
@@ -53,6 +62,7 @@ const deletePeminjaman = async (req, res) => {
 module.exports = {
   getList,
   getDetails,
+  getExportDetails,
   savePeminjaman,
   lookupProducts,
   deletePeminjaman,

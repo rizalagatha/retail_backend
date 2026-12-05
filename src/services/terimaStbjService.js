@@ -101,6 +101,7 @@ const getList = async (filters) => {
       SELECT
         h.stbj_nomor AS nomor,
         h.stbj_tanggal AS tanggal,
+        DATE_FORMAT(h.date_create, '%Y-%m-%d %H:%i:%s') AS tglDibuat,
         h.stbj_keterangan AS keterangan,
         g.gdg_nama AS asalGudang,
         IFNULL((SELECT GROUP_CONCAT(ts.ts_nomor ORDER BY ts.ts_nomor SEPARATOR ', ')
@@ -317,6 +318,7 @@ const getExportDetails = async (filters) => {
         SELECT 
             h.stbj_nomor AS 'Nomor STBJ',
             h.stbj_tanggal AS 'Tgl Kirim',
+            DATE_FORMAT(h.date_create, '%d-%m-%Y %H:%i') AS 'Tgl Dibuat',
             g.gdg_nama AS 'Asal Gudang',
             ts.ts_nomor AS 'Nomor Terima',
             d.tsd_packing AS 'Packing',
@@ -341,6 +343,100 @@ const getExportDetails = async (filters) => {
   return rows;
 };
 
+// Rekap penerimaan per minggu / bulan, dipecah Stok DC vs SPK Retail.
+// Target   = qty STBJ yang dikirim (tdc_stbj), dikelompokkan menurut tanggal kirim STBJ.
+// Diterima = qty penerimaan (tdc_stbj_dtl), dikelompokkan menurut tanggal terima.
+const getRekapPenerimaan = async (filters) => {
+  const { startDate, endDate, gudang } = filters;
+  const periode = filters.periode === "MONTH" ? "MONTH" : "WEEK";
+
+  // Kunci periode: tanggal Senin (minggu) atau tanggal 1 (bulan).
+  // Ekspresi ini tetap (bukan input user), jadi aman disisipkan ke SQL.
+  const kunciPeriode = (kolom) =>
+    periode === "MONTH"
+      ? `DATE_FORMAT(${kolom}, '%Y-%m-01')`
+      : `DATE_FORMAT(DATE_SUB(${kolom}, INTERVAL WEEKDAY(${kolom}) DAY), '%Y-%m-%d')`;
+
+  const [terimaRows] = await pool.query(
+    `SELECT ${kunciPeriode("ts.ts_tanggal")} AS periode,
+            ${sqlAsal("d.tsd_spk_nomor")} AS asal,
+            SUM(d.tsd_jumlah) AS qty
+       FROM tdc_stbj_hdr ts
+       JOIN tdc_stbj_dtl d ON d.tsd_nomor = ts.ts_nomor
+       JOIN kencanaprint.tstbj_hdr h ON h.stbj_nomor = ts.ts_stbj
+      WHERE DATE(ts.ts_tanggal) BETWEEN ? AND ?
+        AND h.stbj_gdg_kode = ?
+      GROUP BY periode, asal`,
+    [startDate, endDate, gudang],
+  );
+
+  const [targetRows] = await pool.query(
+    `SELECT ${kunciPeriode("h.stbj_tanggal")} AS periode,
+            ${sqlAsal("e.tsd_spk_nomor")} AS asal,
+            SUM(e.tsd_jumlah) AS qty
+       FROM kencanaprint.tstbj_hdr h
+       JOIN tdc_stbj e ON e.tsd_nomor = h.stbj_nomor
+      WHERE DATE(h.stbj_tanggal) BETWEEN ? AND ?
+        AND h.stbj_gdg_kode = ?
+      GROUP BY periode, asal`,
+    [startDate, endDate, gudang],
+  );
+
+  const peta = new Map();
+  const ambil = (key) => {
+    if (!peta.has(key)) {
+      peta.set(key, {
+        periode: key,
+        dc: { target: 0, diterima: 0 },
+        retail: { target: 0, diterima: 0 },
+      });
+    }
+    return peta.get(key);
+  };
+  const sisiDari = (asal) => (asal === "RETAIL" ? "retail" : "dc");
+
+  for (const r of targetRows)
+    ambil(r.periode)[sisiDari(r.asal)].target += Number(r.qty || 0);
+  for (const r of terimaRows)
+    ambil(r.periode)[sisiDari(r.asal)].diterima += Number(r.qty || 0);
+
+  const bentukSisi = (target, diterima) => ({
+    target: ke3(target),
+    diterima: ke3(diterima),
+    persen: target > 0 ? Math.round((diterima / target) * 1000) / 10 : null,
+  });
+
+  const rows = [...peta.values()]
+    .sort((a, b) => a.periode.localeCompare(b.periode))
+    .map((p) => ({
+      periode: p.periode,
+      dc: bentukSisi(p.dc.target, p.dc.diterima),
+      retail: bentukSisi(p.retail.target, p.retail.diterima),
+      gabungan: bentukSisi(
+        p.dc.target + p.retail.target,
+        p.dc.diterima + p.retail.diterima,
+      ),
+    }));
+
+  const jumlah = (pilih) => rows.reduce((s, r) => s + pilih(r), 0);
+  const total = {
+    dc: bentukSisi(
+      jumlah((r) => r.dc.target),
+      jumlah((r) => r.dc.diterima),
+    ),
+    retail: bentukSisi(
+      jumlah((r) => r.retail.target),
+      jumlah((r) => r.retail.diterima),
+    ),
+    gabungan: bentukSisi(
+      jumlah((r) => r.gabungan.target),
+      jumlah((r) => r.gabungan.diterima),
+    ),
+  };
+
+  return { periode, rows, total };
+};
+
 module.exports = {
   getList,
   getDetails,
@@ -348,4 +444,5 @@ module.exports = {
   getExportDetails,
   getPosisiPenerimaan,
   ringkasPosisi,
+  getRekapPenerimaan,
 };

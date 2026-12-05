@@ -1,15 +1,10 @@
 const express = require("express");
 const router = express.Router();
 const pettyCashFormController = require("../controllers/pettyCashFormController");
-const {
-  verifyToken,
-  checkPermission,
-} = require("../middleware/authMiddleware");
-
-// Import middleware upload Anda (sesuaikan path-nya jika berbeda)
+const { verifyToken } = require("../middleware/authMiddleware");
 const upload = require("../middleware/uploadMiddleware");
 
-// Gunakan upload.any() karena field name dinamis (file_0, file_1, dst)
+// upload.any() karena field name dinamis (file_0_0, file_1_0, dst)
 router.post(
   "/save",
   verifyToken,
@@ -17,17 +12,26 @@ router.post(
   pettyCashFormController.saveData,
 );
 
-// --- TARUH SALDO DI ATAS :NOMOR ---
+// Route statis di atas :nomor
 router.get("/saldo", verifyToken, pettyCashFormController.getSaldoStore);
+router.get(
+  "/lookup/invoice",
+  verifyToken,
+  pettyCashFormController.lookupInvoice,
+);
+router.get(
+  "/lookup/mutasi-kirim",
+  verifyToken,
+  pettyCashFormController.lookupMutasiKirim,
+);
 router.get(
   "/klaim-detail/:pck_nomor",
   verifyToken,
   pettyCashFormController.getDetailKlaimFinance,
 );
+router.get("/print/:nomor", verifyToken, pettyCashFormController.getPrintData);
 router.get("/:nomor", verifyToken, pettyCashFormController.getDetail);
 router.put("/approve/:nomor", verifyToken, pettyCashFormController.approve);
 router.put("/reject/:nomor", verifyToken, pettyCashFormController.reject);
-router.get("/print/:nomor", verifyToken, pettyCashFormController.getPrintData);
-router.get("/saldo", verifyToken, pettyCashFormController.getSaldoStore);
 
 module.exports = router;

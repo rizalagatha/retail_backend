@@ -37,6 +37,23 @@ const getCabangList = async (user) => {
   return rows;
 };
 
+// Satu sumber filter SJ DC untuk getList & getExportDetails.
+// Alias wajib: h = tdc_sj_hdr, d = tdc_sj_dtl
+const buildDcFilter = ({ startDate, endDate, cabang, kodeBarang }) => {
+  // Predikat tanggal aman untuk DATE maupun DATETIME
+  const params = [cabang ?? "", startDate, endDate];
+  let where = `h.sj_peminta = ''
+      AND h.sj_kecab = ?
+      AND h.sj_tanggal >= ?
+      AND h.sj_tanggal < DATE_ADD(?, INTERVAL 1 DAY)`;
+
+  if (kodeBarang) {
+    where += " AND d.sjd_kode = ?";
+    params.push(kodeBarang);
+  }
+  return { where, params };
+};
+
 /**
  * Mengambil daftar master Surat Jalan (SJ) untuk diterima.
  */
@@ -44,12 +61,7 @@ const getList = async (filters) => {
   const { startDate, endDate, cabang, kodeBarang, source } = filters;
 
   // ── SJ DC ──────────────────────────────────────────
-  const dcParams = [cabang, startDate, endDate];
-  let dcItemFilter = "";
-  if (kodeBarang) {
-    dcItemFilter = "AND d.sjd_kode = ?";
-    dcParams.push(kodeBarang);
-  }
+  const { where: dcWhere, params: dcParams } = buildDcFilter(filters);
 
   const dcQuery = `
     SELECT DISTINCT
@@ -78,10 +90,7 @@ const getList = async (filters) => {
     INNER JOIN tdc_sj_dtl d ON d.sjd_nomor = h.sj_nomor
     LEFT JOIN ttrm_sj_hdr t ON t.tj_nomor = h.sj_noterima
     LEFT JOIN tgudang g ON g.gdg_kode = h.sj_kecab
-    WHERE h.sj_peminta = ''
-      AND h.sj_kecab = ?
-      AND h.sj_tanggal BETWEEN ? AND ?
-      ${dcItemFilter}
+    WHERE ${dcWhere}
   `;
 
   // ── SJ Workshop ────────────────────────────────────
@@ -221,14 +230,11 @@ const remove = async (nomorSj, nomorTerima, user) => {
 };
 
 const getExportDetails = async (filters) => {
-  const { startDate, endDate, cabang, kodeBarang } = filters;
-  let params = [cabang, startDate, endDate];
-  let itemFilter = "";
+  // Sementara: export detail baru mencakup SJ DC. Source Workshop dilewati
+  // sampai bagian Workshop ditambahkan (lihat pertanyaan di bawah).
+  if (filters.source === "WORKSHOP") return [];
 
-  if (kodeBarang) {
-    itemFilter = "AND d.sjd_kode = ?";
-    params.push(kodeBarang);
-  }
+  const { where, params } = buildDcFilter(filters);
 
   const query = `
     SELECT 
@@ -247,10 +253,7 @@ const getExportDetails = async (filters) => {
     LEFT JOIN ttrm_sj_hdr t ON t.tj_nomor = h.sj_noterima
     LEFT JOIN tgudang g ON g.gdg_kode = h.sj_kecab
     LEFT JOIN tbarangdc a ON a.brg_kode = d.sjd_kode
-    WHERE h.sj_peminta = ""
-        AND h.sj_kecab = ?
-        AND h.sj_tanggal BETWEEN ? AND ?
-        ${itemFilter}
+    WHERE ${where}
     ORDER BY h.sj_nomor, d.sjd_kode;
     `;
 

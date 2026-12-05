@@ -738,7 +738,11 @@ const lookupProducts = async (filters) => {
   return { items, total };
 };
 
-const generateAutomasiMintaBarang = async (user) => {
+const generateAutomasiMintaBarang = async (user, options = {}) => {
+  // onlyCabang    : batasi proses ke 1 cabang saja (run manual)
+  // ignoreSchedule: lewati cek jadwal kirim H-1 (hanya berlaku bila onlyCabang diisi)
+  const { onlyCabang = null, ignoreSchedule = false } = options;
+
   const connection = await pool.getConnection();
   try {
     await connection.beginTransaction();
@@ -746,15 +750,20 @@ const generateAutomasiMintaBarang = async (user) => {
     const today = format(new Date(), "yyyy-MM-dd");
 
     // =========================================================================
-    // 1. CEK DUPLIKASI HARIAN
+    // 1. CEK DUPLIKASI HARIAN (per cabang bila onlyCabang diisi)
     // =========================================================================
     const [cekGenerate] = await connection.query(
-      `SELECT 1 FROM tmintabarang_hdr WHERE DATE(date_create) = ? AND mt_otomatis = 'Y' LIMIT 1`,
-      [today],
+      `SELECT 1 FROM tmintabarang_hdr
+       WHERE DATE(date_create) = ? AND mt_otomatis = 'Y'
+       ${onlyCabang ? "AND mt_cab = ?" : ""}
+       LIMIT 1`,
+      onlyCabang ? [today, onlyCabang] : [today],
     );
     if (cekGenerate.length > 0) {
       throw new Error(
-        "Automasi Minta Barang untuk hari ini sudah pernah dijalankan.",
+        onlyCabang
+          ? `Automasi Minta Barang untuk cabang ${onlyCabang} hari ini sudah pernah dijalankan.`
+          : "Automasi Minta Barang untuk hari ini sudah pernah dijalankan.",
       );
     }
 
@@ -776,30 +785,39 @@ const generateAutomasiMintaBarang = async (user) => {
     ];
     const tomorrowDayName = indonesianDays[tomorrow.getDay()];
 
-    // Cek cabang mana saja yang jadwal kirimannya jatuh pada hari esok
-    // Memfilter hanya cabang K01-K03 dan K05-K11 sesuai request sebelumnya
-    const [scheduledStores] = await connection.query(
-      `
-      SELECT cabang_kode 
-      FROM tmaster_jadwal_rutin 
-      WHERE (kiriman_1 = ? OR kiriman_2 = ?)
-        AND cabang_kode IN ('K01', 'K02', 'K03', 'K05', 'K06', 'K07', 'K08', 'K09', 'K10', 'K11', 'K12', 'K13', 'K14', 'K15', 'K16', 'K17', 'K18', 'K19', 'K20', 'K21', 'K22', 'K23', 'K24', 'K25', 'K26', 'K27', 'K28', 'K29', 'K30')
-    `,
-      [tomorrowDayName, tomorrowDayName],
-    );
+    let activeCabangs = [];
 
-    // Jika besok tidak ada jadwal kirim untuk cabang manapun, stop proses disini
-    if (scheduledStores.length === 0) {
-      await connection.rollback();
-      return {
-        message: `Hari ini tidak ada antrean. Besok (${tomorrowDayName}) tidak ada jadwal pengiriman untuk cabang manapun.`,
-        jalur_hijau_docs: 0,
-        jalur_kuning_items: 0,
-      };
+    if (onlyCabang && ignoreSchedule) {
+      // Run manual 1 cabang: abaikan jadwal kirim
+      activeCabangs = [onlyCabang];
+    } else {
+      // Cek cabang mana saja yang jadwal kirimannya jatuh pada hari esok
+      const [scheduledStores] = await connection.query(
+        `
+        SELECT cabang_kode 
+        FROM tmaster_jadwal_rutin 
+        WHERE (kiriman_1 = ? OR kiriman_2 = ?)
+          AND cabang_kode IN ('K01', 'K02', 'K03', 'K05', 'K06', 'K07', 'K08', 'K09', 'K10', 'K11', 'K12', 'K13', 'K14', 'K15', 'K16', 'K17', 'K18', 'K19', 'K20', 'K21', 'K22', 'K23', 'K24', 'K25', 'K26', 'K27', 'K28', 'K29', 'K30')
+      `,
+        [tomorrowDayName, tomorrowDayName],
+      );
+
+      activeCabangs = scheduledStores
+        .map((row) => row.cabang_kode)
+        .filter((c) => !onlyCabang || c === onlyCabang);
+
+      // Jika besok tidak ada jadwal kirim untuk cabang manapun, stop proses disini
+      if (activeCabangs.length === 0) {
+        await connection.rollback();
+        return {
+          message: `Hari ini tidak ada antrean. Besok (${tomorrowDayName}) tidak ada jadwal pengiriman untuk ${
+            onlyCabang ? `cabang ${onlyCabang}` : "cabang manapun"
+          }.`,
+          jalur_hijau_docs: 0,
+          jalur_kuning_items: 0,
+        };
+      }
     }
-
-    // Tampung list cabang yang aktif besok ke dalam array
-    const activeCabangs = scheduledStores.map((row) => row.cabang_kode);
 
     // =========================================================================
     // 2.5 AUTO-CLOSE PERMINTAAN OTOMATIS LAMA YANG BELUM DIPROSES DC

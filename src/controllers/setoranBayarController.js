@@ -13,7 +13,7 @@ const getCabangList = async (req, res) => {
 
 const getList = async (req, res) => {
   try {
-    const data = await service.getList(req.query);
+    const data = await service.getList(req.query, req.user);
     res.json(data);
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -22,7 +22,7 @@ const getList = async (req, res) => {
 
 const getDetails = async (req, res) => {
   try {
-    const data = await service.getDetails(req.params.nomor);
+    const data = await service.getDetails(req.params.nomor, req.user);
     res.json(data);
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -40,7 +40,7 @@ const remove = async (req, res) => {
       // A. Ambil Header
       const [headerRows] = await pool.query(
         "SELECT * FROM tsetor_hdr WHERE sh_nomor = ?",
-        [nomor]
+        [nomor],
       );
 
       if (headerRows.length > 0) {
@@ -49,13 +49,13 @@ const remove = async (req, res) => {
         // B. Ambil Detail (Gunakan sd_sh_nomor)
         const [detailRows] = await pool.query(
           "SELECT * FROM tsetor_dtl WHERE sd_sh_nomor = ? ORDER BY sd_nourut",
-          [nomor]
+          [nomor],
         );
 
         // C. Gabungkan
         oldData = {
           ...header,
-          items: detailRows
+          items: detailRows,
         };
       }
     } catch (e) {
@@ -69,12 +69,12 @@ const remove = async (req, res) => {
     if (oldData) {
       auditService.logActivity(
         req,
-        "DELETE",            // Action
-        "SETORAN_BAYAR",     // Module
-        nomor,               // Target ID
-        oldData,             // Data Lama (Header + Items)
-        null,                // Data Baru (Null)
-        `Menghapus Setoran Pembayaran (Customer: ${oldData.sh_cus_kode || "Unknown"})`
+        "DELETE", // Action
+        "SETORAN_BAYAR", // Module
+        nomor, // Target ID
+        oldData, // Data Lama (Header + Items)
+        null, // Data Baru (Null)
+        `Menghapus Setoran Pembayaran (Customer: ${oldData.sh_cus_kode || "Unknown"})`,
       );
     }
 
@@ -86,7 +86,7 @@ const remove = async (req, res) => {
 
 const exportDetails = async (req, res) => {
   try {
-    const data = await service.getExportDetails(req.query);
+    await service.getExportDetails(req.query, req.user);
     res.json(data);
   } catch (error) {
     res.status(500).json({ message: error.message });

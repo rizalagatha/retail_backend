@@ -13,7 +13,16 @@ const getCabangList = async (req, res) => {
 
 const getList = async (req, res) => {
   try {
-    const data = await service.getList(req.query);
+    const data = await service.getList(req.query, req.user);
+    res.json(data);
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+const getExportDetails = async (req, res) => {
+  try {
+    const data = await service.getExportDetails(req.query, req.user);
     res.json(data);
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -40,7 +49,7 @@ const remove = async (req, res) => {
       // A. Ambil Header
       const [headerRows] = await pool.query(
         "SELECT * FROM tmutasistok_hdr WHERE mso_nomor = ?",
-        [nomor]
+        [nomor],
       );
 
       if (headerRows.length > 0) {
@@ -49,13 +58,13 @@ const remove = async (req, res) => {
         // B. Ambil Detail (Gunakan msod_nomor)
         const [detailRows] = await pool.query(
           "SELECT * FROM tmutasistok_dtl WHERE msod_nomor = ? ORDER BY msod_nourut",
-          [nomor]
+          [nomor],
         );
 
         // C. Gabungkan
         oldData = {
           ...header,
-          items: detailRows
+          items: detailRows,
         };
       }
     } catch (e) {
@@ -69,12 +78,12 @@ const remove = async (req, res) => {
     if (oldData) {
       auditService.logActivity(
         req,
-        "DELETE",            // Action
-        "MUTASI_STOK",       // Module
-        nomor,               // Target ID
-        oldData,             // Data Lama (Header + Items)
-        null,                // Data Baru (Null)
-        `Menghapus Dokumen Mutasi Stok (Gudang: ${oldData.mso_gudang || "Unknown"})`
+        "DELETE", // Action
+        "MUTASI_STOK", // Module
+        nomor, // Target ID
+        oldData, // Data Lama (Header + Items)
+        null, // Data Baru (Null)
+        `Menghapus Dokumen Mutasi Stok (Gudang: ${oldData.mso_gudang || "Unknown"})`,
       );
     }
 
@@ -84,4 +93,10 @@ const remove = async (req, res) => {
   }
 };
 
-module.exports = { getCabangList, getList, getDetails, remove };
+module.exports = {
+  getCabangList,
+  getList,
+  getExportDetails,
+  getDetails,
+  remove,
+};

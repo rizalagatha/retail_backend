@@ -17,13 +17,27 @@ const getCabangList = async (user) => {
   return rows;
 };
 
-const getList = async (filters) => {
-  const { startDate, endDate, cabang } = filters;
+// Satu sumber filter untuk getList & getExportDetails.
+// Alias wajib: h = tmutasistok_hdr
+const buildMutasiFilter = ({ startDate, endDate, cabang }, user) => {
+  // Non-KDC dipaksa ke cabangnya sendiri; KDC boleh pilih cabang
+  const cab = user?.cabang === "KDC" ? cabang : user?.cabang;
+  return {
+    // Predikat tanggal aman untuk DATE maupun DATETIME
+    where: `h.mso_cab = ?
+        AND h.mso_tanggal >= ?
+        AND h.mso_tanggal < DATE_ADD(?, INTERVAL 1 DAY)`,
+    params: [cab ?? "", startDate, endDate], // cab kosong => tidak ada hasil
+  };
+};
+
+const getList = async (filters, user) => {
+  const { where, params } = buildMutasiFilter(filters, user);
+
   const query = `
     SELECT 
         h.mso_nomor AS Nomor,
         h.mso_tanggal AS Tanggal,
-        IF(h.mso_jenis="SP", "Showroom ke Pesanan", "Pesanan ke Showroom") AS Jenis,
         ${JENIS_LABEL_SQL} AS Jenis,
         h.mso_so_nomor AS NoSO,
         IF(h.mso_so_nomor = "", "", IFNULL((SELECT inv_nomor FROM tinv_hdr v WHERE inv_nomor_so = h.mso_so_nomor ORDER BY v.inv_nomor DESC LIMIT 1), "")) AS Invoice,
@@ -36,12 +50,49 @@ const getList = async (filters) => {
     FROM tmutasistok_hdr h
     LEFT JOIN tso_hdr o ON o.so_nomor = h.mso_so_nomor
     LEFT JOIN tcustomer c ON c.cus_kode = o.so_cus_kode
-    WHERE h.mso_cab = ? 
-        AND h.mso_tanggal BETWEEN ? AND ?
+    WHERE ${where}
     ORDER BY h.mso_nomor DESC;
     `;
-  const [rows] = await pool.query(query, [cabang, startDate, endDate]);
+  const [rows] = await pool.query(query, params);
   return rows;
+};
+
+// Detail untuk export: header dari getList (urutan & angka identik dengan halaman),
+// lalu baris barang diambil dengan satu query ringan.
+const getExportDetails = async (filters, user) => {
+  const headers = await getList(filters, user);
+  if (headers.length === 0) return [];
+
+  const nomorList = headers.map((h) => h.Nomor);
+
+  const [lines] = await pool.query(
+    `SELECT 
+        d.msod_nomor AS Nomor,
+        d.msod_kode AS Kode,
+        TRIM(CONCAT(a.brg_jeniskaos, " ", a.brg_tipe, " ", a.brg_lengan, " ", a.brg_jeniskain, " ", a.brg_warna)) AS Nama,
+        d.msod_ukuran AS Ukuran,
+        d.msod_jumlah AS Qty
+     FROM tmutasistok_dtl d
+     LEFT JOIN tbarangdc a ON a.brg_kode = d.msod_kode
+     WHERE d.msod_nomor IN (?)
+     ORDER BY d.msod_nomor, d.msod_kode, d.msod_ukuran`,
+    [nomorList],
+  );
+
+  const byDoc = new Map();
+  for (const line of lines) {
+    if (!byDoc.has(line.Nomor)) byDoc.set(line.Nomor, []);
+    byDoc.get(line.Nomor).push(line);
+  }
+
+  // Urutan dokumen mengikuti getList
+  const result = [];
+  for (const h of headers) {
+    for (const line of byDoc.get(h.Nomor) ?? []) {
+      result.push({ ...h, ...line });
+    }
+  }
+  return result;
 };
 
 const getDetails = async (nomor) => {
@@ -97,4 +148,10 @@ const remove = async (nomor, user) => {
   }
 };
 
-module.exports = { getCabangList, getList, getDetails, remove };
+module.exports = {
+  getCabangList,
+  getList,
+  getExportDetails,
+  getDetails,
+  remove,
+};

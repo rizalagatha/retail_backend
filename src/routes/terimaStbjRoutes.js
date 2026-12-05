@@ -13,32 +13,38 @@ router.get(
   "/export-details",
   verifyToken,
   checkPermission(MENU_ID, "view"),
-  controller.exportDetails
+  controller.exportDetails,
+);
+router.get(
+  "/rekap",
+  verifyToken,
+  checkPermission(MENU_ID, "view"),
+  controller.getRekap,
 );
 
 router.get(
   "/",
   verifyToken,
   checkPermission(MENU_ID, "view"),
-  controller.getList
+  controller.getList,
 );
 router.get(
   "/details",
   verifyToken,
   checkPermission(MENU_ID, "view"),
-  controller.getDetails
+  controller.getDetails,
 );
 router.delete(
   "/cancel-receipt",
   verifyToken,
   checkPermission(MENU_ID, "delete"),
-  controller.cancelReceipt
+  controller.cancelReceipt,
 );
 router.delete(
   "/cancel-rejection",
   verifyToken,
   checkPermission(MENU_ID, "delete"),
-  controller.cancelRejection
+  controller.cancelRejection,
 );
 
 module.exports = router;

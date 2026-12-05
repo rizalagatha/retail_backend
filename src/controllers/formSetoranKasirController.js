@@ -13,7 +13,7 @@ const getCabangList = async (req, res) => {
 
 const getList = async (req, res) => {
   try {
-    const data = await service.getList(req.query);
+    const data = await service.getList(req.query, req.user);
     res.json(data);
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -22,7 +22,7 @@ const getList = async (req, res) => {
 
 const getDetails = async (req, res) => {
   try {
-    const data = await service.getDetails(req.params.nomor);
+    const data = await service.getDetails(req.params.nomor, req.user);
     res.json(data);
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -39,7 +39,7 @@ const remove = async (req, res) => {
     try {
       const [rows] = await pool.query(
         "SELECT * FROM tform_setorkasir_hdr WHERE fsk_nomor = ?",
-        [nomor]
+        [nomor],
       );
       if (rows.length > 0) oldData = rows[0];
     } catch (e) {
@@ -58,7 +58,7 @@ const remove = async (req, res) => {
         nomor, // Target ID
         oldData, // Data Lama
         null, // Data Baru
-        `Menghapus FSK dari List (Tanggal: ${oldData.fsk_tanggal || "-"})`
+        `Menghapus FSK dari List (Tanggal: ${oldData.fsk_tanggal || "-"})`,
       );
     }
 
@@ -68,18 +68,9 @@ const remove = async (req, res) => {
   }
 };
 
-const exportHeaders = async (req, res) => {
-  try {
-    const data = await service.getExportHeaders(req.query);
-    res.json(data);
-  } catch (error) {
-    res.status(500).json({ message: error.message });
-  }
-};
-
 const exportDetails = async (req, res) => {
   try {
-    const data = await service.getExportDetails(req.query);
+    const data = await service.getExportDetails(req.query, req.user);
     res.json(data);
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -91,6 +82,5 @@ module.exports = {
   getList,
   getDetails,
   remove,
-  exportHeaders,
   exportDetails,
 };

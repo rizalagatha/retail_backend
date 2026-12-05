@@ -1673,10 +1673,53 @@ const saveOnlineOffer = async (body) => {
   }
 };
 
+const getOpenDocsByCustomer = async (cusKode, excludeNomor) => {
+  const [penawaran] = await pool.query(
+    `
+    SELECT h.pen_nomor AS nomor,
+           DATE_FORMAT(h.pen_tanggal, '%Y-%m-%d') AS tanggal,
+           h.pen_cab AS cabang
+    FROM tpenawaran_hdr h
+    WHERE h.pen_cus_kode = ?
+      AND h.pen_nomor <> ?
+      AND (h.pen_alasan IS NULL OR h.pen_alasan = '')
+      AND NOT EXISTS (SELECT 1 FROM tso_hdr so WHERE so.so_pen_nomor = h.pen_nomor)
+    ORDER BY h.pen_tanggal DESC
+    LIMIT 20
+    `,
+    [cusKode, excludeNomor || ""],
+  );
+
+  const [suratPesanan] = await pool.query(
+    `
+    SELECT h.so_nomor AS nomor,
+           DATE_FORMAT(h.so_tanggal, '%Y-%m-%d') AS tanggal,
+           h.so_cab AS cabang
+    FROM tso_hdr h
+    WHERE h.so_cus_kode = ?
+      AND h.so_aktif = 'Y'
+      AND h.so_close = 0
+      AND IFNULL((
+            SELECT SUM(dd.invd_jumlah)
+            FROM tinv_hdr hh
+            JOIN tinv_dtl dd ON dd.invd_inv_nomor = hh.inv_nomor
+            WHERE hh.inv_sts_pro = 0 AND hh.inv_nomor_so = h.so_nomor
+          ), 0)
+        < IFNULL((SELECT SUM(d.sod_jumlah) FROM tso_dtl d WHERE d.sod_so_nomor = h.so_nomor), 0)
+    ORDER BY h.so_tanggal DESC
+    LIMIT 20
+    `,
+    [cusKode],
+  );
+
+  return { penawaran, suratPesanan };
+};
+
 module.exports = {
   generateNewOfferNumber,
   searchCustomers,
   getCustomerDetails,
+  getOpenDocsByCustomer,
   saveOffer,
   deleteOfferDp,
   saveOfferDp,

@@ -68,6 +68,17 @@ const getCustomerDetails = async (req, res) => {
   }
 };
 
+const getOpenDocs = async (req, res) => {
+  try {
+    const { kode } = req.params;
+    const { exclude } = req.query;
+    const data = await offerFormService.getOpenDocsByCustomer(kode, exclude);
+    res.json(data);
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
 // [AUDIT TRAIL DITERAPKAN DI SINI]
 const saveOffer = async (req, res) => {
   try {
@@ -258,6 +269,7 @@ module.exports = {
   getNextNumber,
   searchCustomers,
   getCustomerDetails,
+  getOpenDocs,
   saveOffer,
   saveDp,
   deleteDp,

@@ -1,33 +1,43 @@
 const pool = require("../config/database");
 
-const getList = async (filters, user) => {
-  const { startDate, endDate, belumAccSaja } = filters;
+// Satu sumber filter untuk getList & getExportDetails.
+// Alias wajib: h = tkor_hdr
+const buildKoreksiFilter = ({ startDate, endDate, belumAccSaja }, user) => {
+  // Predikat tanggal aman untuk DATE maupun DATETIME
+  const clauses = [
+    "h.kor_tanggal >= ?",
+    "h.kor_tanggal < DATE_ADD(?, INTERVAL 1 DAY)",
+  ];
+  const params = [startDate, endDate];
 
-  let whereClauses = ["h.kor_tanggal BETWEEN ? AND ?"];
-  let params = [startDate, endDate];
-
-  // Logika Otorisasi: Cabang lihat data sendiri, KDC lihat semua
+  // Otorisasi: cabang lihat data sendiri, KDC lihat semua
   if (user.cabang !== "KDC") {
-    whereClauses.push("h.kor_cab = ?");
+    clauses.push("h.kor_cab = ?");
     params.push(user.cabang);
   }
 
   if (belumAccSaja === "true" || belumAccSaja === true) {
-    whereClauses.push('h.kor_acc = ""');
+    clauses.push('(h.kor_acc IS NULL OR h.kor_acc = "")');
   }
+
+  return { where: clauses.join(" AND "), params };
+};
+
+const getList = async (filters, user) => {
+  const { where, params } = buildKoreksiFilter(filters, user);
 
   const masterQuery = `
         SELECT 
             h.kor_nomor AS nomor,
             h.kor_tanggal AS tanggal,
-            g.gdg_nama AS cabang, -- [FIX] Ambil Nama Cabang dari join tabel gudang
+            g.gdg_nama AS cabang,
             h.kor_ket AS keterangan,
             h.kor_acc AS diAccOleh,
             DATE_FORMAT(h.date_acc, "%d-%m-%Y %H:%i:%s") AS tglAcc,
             h.kor_closing AS closing
         FROM tkor_hdr h
-        LEFT JOIN tgudang g ON g.gdg_kode = h.kor_cab -- [TAMBAH] Join ke tabel gudang
-        WHERE ${whereClauses.join(" AND ")}
+        LEFT JOIN tgudang g ON g.gdg_kode = h.kor_cab
+        WHERE ${where}
         ORDER BY h.kor_tanggal DESC, h.kor_nomor DESC;
     `;
   const [rows] = await pool.query(masterQuery, params);
@@ -159,19 +169,7 @@ const remove = async (nomor, user) => {
 };
 
 const getExportDetails = async (filters, user) => {
-  const { startDate, endDate, belumAccSaja } = filters;
-
-  let whereClauses = ["DATE(h.kor_tanggal) BETWEEN ? AND ?"];
-  let params = [startDate, endDate];
-
-  if (user.cabang !== "KDC") {
-    whereClauses.push("h.kor_cab = ?");
-    params.push(user.cabang);
-  }
-
-  if (belumAccSaja === "true" || belumAccSaja === true) {
-    whereClauses.push('(h.kor_acc IS NULL OR h.kor_acc = "")');
-  }
+  const { where, params } = buildKoreksiFilter(filters, user);
 
   const query = `
         SELECT 
@@ -179,7 +177,7 @@ const getExportDetails = async (filters, user) => {
             g.gdg_nama AS 'Cabang',
             h.kor_tanggal AS 'Tanggal',
             h.kor_ket AS 'Keterangan Header',
-            COALESCE(h.kor_acc, '-') AS 'DiAcc Oleh',
+            IF(IFNULL(h.kor_acc, '') = '', '-', h.kor_acc) AS 'DiAcc Oleh',
             d.kord_kode AS 'Kode Barang',
             COALESCE(
                 NULLIF(TRIM(CONCAT(IFNULL(a.brg_jeniskaos, ''), " ", IFNULL(a.brg_tipe, ''), " ", IFNULL(a.brg_lengan, ''), " ", IFNULL(a.brg_jeniskain, ''), " ", IFNULL(a.brg_warna, ''))), ''),
@@ -191,15 +189,15 @@ const getExportDetails = async (filters, user) => {
             d.kord_jumlah AS 'Stok Fisik',
             (d.kord_jumlah - d.kord_stok) AS 'Selisih',
             d.kord_hpp AS 'HPP',
-            ((d.kord_jumlah - d.kord_stok) * d.kord_hpp) AS 'Nominal',
+            (d.kord_selisih * d.kord_hpp) AS 'Nominal',
             d.kord_ket AS 'Keterangan Item'
         FROM tkor_hdr h
         INNER JOIN tkor_dtl d ON d.kord_kor_nomor = h.kor_nomor
         LEFT JOIN tbarangdc a ON a.brg_kode = d.kord_kode
         LEFT JOIN kencanaprint.tgarmen_brg tb ON tb.brg_kode = d.kord_kode
         LEFT JOIN tgudang g ON g.gdg_kode = h.kor_cab
-        WHERE ${whereClauses.join(" AND ")}
-        ORDER BY h.kor_tanggal, h.kor_nomor;
+        WHERE ${where}
+        ORDER BY h.kor_tanggal, h.kor_nomor, d.kord_kode, d.kord_ukuran;
     `;
 
   const [rows] = await pool.query(query, params);

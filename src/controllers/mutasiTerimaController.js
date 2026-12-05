@@ -4,7 +4,7 @@ const pool = require("../config/database"); // Import Pool untuk Snapshot
 
 const getList = async (req, res) => {
   try {
-    const data = await service.getList(req.query);
+    const data = await service.getList(req.query, req.user);
     res.json(data);
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -35,7 +35,7 @@ const cancelReceipt = async (req, res) => {
       // Langkah A: Cari tahu dulu nomor terimanya apa dari tabel Pengiriman (tmsk_hdr)
       const [mskRows] = await pool.query(
         "SELECT msk_noterima FROM tmsk_hdr WHERE msk_nomor = ?",
-        [nomor]
+        [nomor],
       );
 
       if (mskRows.length > 0 && mskRows[0].msk_noterima) {
@@ -44,7 +44,7 @@ const cancelReceipt = async (req, res) => {
         // Langkah B: Ambil data Header Penerimaan (tmst_hdr)
         const [mstRows] = await pool.query(
           "SELECT * FROM tmst_hdr WHERE mst_nomor = ?",
-          [nomorTerima]
+          [nomorTerima],
         );
 
         if (mstRows.length > 0) {
@@ -53,18 +53,21 @@ const cancelReceipt = async (req, res) => {
           // Langkah C: Ambil Detail Penerimaan (tmst_dtl)
           const [detailRows] = await pool.query(
             "SELECT * FROM tmst_dtl WHERE mstd_nomor = ? ORDER BY mstd_kode", // Gunakan mstd_nomor
-            [nomorTerima]
+            [nomorTerima],
           );
 
           // Langkah D: Gabungkan
           oldData = {
             ...header,
-            items: detailRows
+            items: detailRows,
           };
         }
       }
     } catch (e) {
-      console.warn("Gagal snapshot oldData cancel receipt mutasi terima:", e.message);
+      console.warn(
+        "Gagal snapshot oldData cancel receipt mutasi terima:",
+        e.message,
+      );
     }
 
     // 2. PROSES: Jalankan service cancel
@@ -74,12 +77,12 @@ const cancelReceipt = async (req, res) => {
     if (oldData) {
       auditService.logActivity(
         req,
-        "DELETE",            // Action (Batal Terima = Hapus Dokumen Terima)
-        "MUTASI_TERIMA",     // Module
-        nomorTerima,         // Target ID adalah Nomor Terima (mst_nomor)
-        oldData,             // Data Lama (Header + Items)
+        "DELETE", // Action (Batal Terima = Hapus Dokumen Terima)
+        "MUTASI_TERIMA", // Module
+        nomorTerima, // Target ID adalah Nomor Terima (mst_nomor)
+        oldData, // Data Lama (Header + Items)
         { linked_shipment: nomor }, // New Value (Info link ke pengiriman asal)
-        `Membatalkan Penerimaan Barang (Ref Kirim: ${nomor})`
+        `Membatalkan Penerimaan Barang (Ref Kirim: ${nomor})`,
       );
     }
 
@@ -91,7 +94,7 @@ const cancelReceipt = async (req, res) => {
 
 const exportDetails = async (req, res) => {
   try {
-    const data = await service.getExportDetails(req.query);
+    const data = await service.getExportDetails(req.query, req.user);
     res.json(data);
   } catch (error) {
     res.status(500).json({ message: error.message });

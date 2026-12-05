@@ -8,43 +8,36 @@ const {
 
 const MENU_ID = "54";
 
-// [PENTING] Route Export di ATAS
-router.get(
-  "/export-headers",
-  verifyToken,
-  checkPermission(MENU_ID, "view"),
-  controller.exportHeaders
-);
 router.get(
   "/export-details",
   verifyToken,
   checkPermission(MENU_ID, "view"),
-  controller.exportDetails
+  controller.exportDetails,
 );
 
 router.get(
   "/",
   verifyToken,
   checkPermission(MENU_ID, "view"),
-  controller.getList
+  controller.getList,
 );
 router.get(
   "/details/:nomor",
   verifyToken,
   checkPermission(MENU_ID, "view"),
-  controller.getDetails
+  controller.getDetails,
 );
 router.get(
   "/lookup/cabang",
   verifyToken,
   checkPermission(MENU_ID, "view"),
-  controller.getCabangList
+  controller.getCabangList,
 );
 router.delete(
   "/:nomor",
   verifyToken,
   checkPermission(MENU_ID, "delete"),
-  controller.remove
+  controller.remove,
 );
 
 module.exports = router;

@@ -78,16 +78,28 @@ const savePeminjaman = async (data, user) => {
   }
 };
 
-const getList = async (filters, user) => {
-  const { startDate, endDate, cabang } = filters;
+// Satu sumber filter untuk getList & getExportDetails.
+// Alias wajib: h = tpeminjaman_hdr
+const buildPeminjamanFilter = ({ startDate, endDate, cabang }, user) => {
+  // Predikat tanggal aman untuk DATE maupun DATETIME
+  const clauses = [
+    "h.pj_tanggal >= ?",
+    "h.pj_tanggal < DATE_ADD(?, INTERVAL 1 DAY)",
+  ];
+  const params = [startDate, endDate];
 
-  let branchFilter = "";
-  let params = [startDate, endDate];
-
-  if (cabang && cabang !== "ALL") {
-    branchFilter = " AND h.pj_cab = ? ";
-    params.push(cabang);
+  // Non-KDC dipaksa ke cabangnya sendiri; KDC boleh pilih cabang atau ALL
+  const cab = user?.cabang === "KDC" ? cabang : user?.cabang;
+  if (cab !== "ALL") {
+    clauses.push("h.pj_cab = ?");
+    params.push(cab ?? ""); // kosong => tidak ada hasil, bukan semua cabang
   }
+
+  return { where: clauses.join(" AND "), params };
+};
+
+const getList = async (filters, user) => {
+  const { where, params } = buildPeminjamanFilter(filters, user);
 
   const query = `
         SELECT 
@@ -107,7 +119,7 @@ const getList = async (filters, user) => {
             
             (SELECT SUM(pjd_qty) FROM tpeminjaman_dtl WHERE pjd_nomor = h.pj_nomor) AS totalQty,
 
-            -- [BARU] Hitung Total Nominal (Qty x Harga Barang)
+            -- Total Nominal (Qty x Harga Barang)
             IFNULL((
                 SELECT SUM(d.pjd_qty * IFNULL(b.brgd_harga, 0)) 
                 FROM tpeminjaman_dtl d 
@@ -117,8 +129,7 @@ const getList = async (filters, user) => {
 
         FROM tpeminjaman_hdr h
         LEFT JOIN tpengembalian_hdr k ON k.pk_ref_pinjam = h.pj_nomor
-        WHERE h.pj_tanggal BETWEEN ? AND ?
-        ${branchFilter}
+        WHERE ${where}
         ORDER BY h.pj_nomor DESC`;
 
   const [rows] = await pool.query(query, params);
@@ -151,4 +162,37 @@ async function generatePjNomor(cab, conn) {
   return prefix + (lastNo + 1).toString().padStart(4, "0");
 }
 
-module.exports = { savePeminjaman, getList, getDetail };
+const getExportDetails = async (filters, user) => {
+  const { where, params } = buildPeminjamanFilter(filters, user);
+
+  const query = `
+        SELECT 
+            h.pj_nomor AS 'Nomor',
+            h.pj_tanggal AS 'Tanggal Pinjam',
+            h.pj_deadline AS 'Deadline',
+            h.pj_cab AS 'Store',
+            h.pj_nama AS 'PIC Peminjam',
+            h.pj_ket AS 'Keterangan',
+            h.pj_status_acc AS 'Status ACC',
+            h.pj_status_kembali AS 'Sudah Kembali',
+            k.pk_nomor AS 'No Pengembalian',
+            k.pk_tanggal AS 'Tgl Kembali',
+            d.pjd_kode AS 'Kode Barang',
+            TRIM(CONCAT(a.brg_jeniskaos, " ", a.brg_tipe, " ", a.brg_lengan, " ", a.brg_jeniskain, " ", a.brg_warna)) AS 'Nama Barang',
+            d.pjd_ukuran AS 'Ukuran',
+            d.pjd_qty AS 'Jumlah',
+            IFNULL(b.brgd_harga, 0) AS 'Harga',
+            (d.pjd_qty * IFNULL(b.brgd_harga, 0)) AS 'Nominal'
+        FROM tpeminjaman_hdr h
+        INNER JOIN tpeminjaman_dtl d ON d.pjd_nomor = h.pj_nomor
+        LEFT JOIN tpengembalian_hdr k ON k.pk_ref_pinjam = h.pj_nomor
+        LEFT JOIN tbarangdc a ON a.brg_kode = d.pjd_kode
+        LEFT JOIN tbarangdc_dtl b ON b.brgd_kode = d.pjd_kode AND b.brgd_ukuran = d.pjd_ukuran
+        WHERE ${where}
+        ORDER BY h.pj_nomor, d.pjd_kode, d.pjd_ukuran`;
+
+  const [rows] = await pool.query(query, params);
+  return rows;
+};
+
+module.exports = { savePeminjaman, getList, getDetail, getExportDetails };

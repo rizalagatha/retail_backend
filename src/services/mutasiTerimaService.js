@@ -1,7 +1,28 @@
 const pool = require("../config/database");
 
-const getList = async (filters) => {
-  const { startDate, endDate, cabang, itemCode } = filters;
+// Satu sumber filter untuk getList & getExportDetails.
+// Alias wajib: h = tmsk_hdr, d = tmsk_dtl
+const buildMutasiTerimaFilter = (
+  { startDate, endDate, cabang, itemCode },
+  user,
+) => {
+  // Non-KDC dipaksa ke cabangnya sendiri; KDC boleh memilih cabang
+  const cab = user?.cabang === "KDC" ? cabang : user?.cabang;
+  const code = itemCode || null;
+
+  return {
+    // Predikat tanggal aman untuk DATE maupun DATETIME
+    where: `h.msk_kecab = ?
+        AND h.msk_status_acc <> 'MENUNGGU'
+        AND h.msk_tanggal >= ?
+        AND h.msk_tanggal < DATE_ADD(?, INTERVAL 1 DAY)
+        AND (? IS NULL OR d.mskd_kode = ?)`,
+    params: [cab ?? "", startDate, endDate, code, code], // cab kosong => tidak ada hasil
+  };
+};
+
+const getList = async (filters, user) => {
+  const { where, params } = buildMutasiTerimaFilter(filters, user);
 
   const query = `
     SELECT
@@ -11,20 +32,16 @@ const getList = async (filters) => {
       t.mst_tanggal AS tglTerima,
       f.gdg_nama AS dariStore,
       h.msk_ket AS keterangan,
+      h.user_create AS usr,
       IFNULL(t.mst_closing, 'N') AS closing
     FROM tmsk_hdr h
     INNER JOIN tmsk_dtl d ON d.mskd_nomor = h.msk_nomor
     LEFT JOIN tmst_hdr t ON t.mst_nomor = h.msk_noterima
     LEFT JOIN tgudang f ON f.gdg_kode = h.msk_cab
-    WHERE
-      h.msk_kecab = ?
-      AND h.msk_status_acc <> 'MENUNGGU'
-      AND h.msk_tanggal BETWEEN ? AND ?
-      AND (? IS NULL OR d.mskd_kode = ?)
+    WHERE ${where}
     GROUP BY h.msk_nomor
     ORDER BY h.msk_noterima, h.msk_tanggal DESC, h.msk_nomor DESC;
   `;
-  const params = [cabang, startDate, endDate, itemCode || null, itemCode];
   const [rows] = await pool.query(query, params);
   return rows;
 };
@@ -95,36 +112,43 @@ const cancelReceipt = async (nomorKirim, user) => {
   }
 };
 
-const getExportDetails = async (filters) => {
-  const { startDate, endDate, cabang, itemCode } = filters;
+// Detail untuk export: dokumen dari getList (filter, urutan, dan kolom identik
+// dengan halaman), lalu baris barang diambil dengan satu query ringan.
+const getExportDetails = async (filters, user) => {
+  const headers = await getList(filters, user);
+  if (headers.length === 0) return [];
 
-  const query = `
-    SELECT
-      h.msk_nomor AS nomor_kirim,
-      h.msk_tanggal AS tanggal_kirim,
-      h.msk_noterima AS nomor_terima,
-      t.mst_tanggal AS tanggal_terima,
-      f.gdg_nama AS dari_store,
-      d.mskd_kode AS kode_barang,
-      TRIM(CONCAT(a.brg_jeniskaos, " ", a.brg_tipe, " ", a.brg_lengan, " ", a.brg_jeniskain, " ", a.brg_warna)) AS nama_barang,
-      d.mskd_ukuran AS ukuran,
-      d.mskd_jumlah AS jumlah
-    FROM tmsk_hdr h
-    INNER JOIN tmsk_dtl d ON d.mskd_nomor = h.msk_nomor
-    LEFT JOIN tmst_hdr t ON t.mst_nomor = h.msk_noterima
-    LEFT JOIN tgudang f ON f.gdg_kode = h.msk_cab
-    LEFT JOIN tbarangdc a ON a.brg_kode = d.mskd_kode
-    WHERE
-      h.msk_kecab = ?
-      AND h.msk_status_acc <> 'MENUNGGU'
-      -- [FIX] Gunakan DATE() agar jam diabaikan
-      AND DATE(h.msk_tanggal) BETWEEN ? AND ?
-      AND (? IS NULL OR d.mskd_kode = ?)
-    ORDER BY h.msk_nomor, d.mskd_kode, d.mskd_ukuran;
-  `;
-  const params = [cabang, startDate, endDate, itemCode || null, itemCode];
-  const [rows] = await pool.query(query, params);
-  return rows;
+  const itemCode = filters.itemCode || null;
+
+  const [lines] = await pool.query(
+    `SELECT
+        d.mskd_nomor AS nomor,
+        d.mskd_kode AS kode,
+        TRIM(CONCAT(a.brg_jeniskaos, ' ', a.brg_tipe, ' ', a.brg_lengan, ' ', a.brg_jeniskain, ' ', a.brg_warna)) AS nama,
+        d.mskd_ukuran AS ukuran,
+        d.mskd_jumlah AS jumlah
+     FROM tmsk_dtl d
+     LEFT JOIN tbarangdc a ON a.brg_kode = d.mskd_kode
+     WHERE d.mskd_nomor IN (?)
+       AND (? IS NULL OR d.mskd_kode = ?)
+     ORDER BY d.mskd_nomor, d.mskd_kode, d.mskd_ukuran`,
+    [headers.map((h) => h.nomor), itemCode, itemCode],
+  );
+
+  const byDoc = new Map();
+  for (const line of lines) {
+    if (!byDoc.has(line.nomor)) byDoc.set(line.nomor, []);
+    byDoc.get(line.nomor).push(line);
+  }
+
+  // Urutan dokumen mengikuti getList
+  const result = [];
+  for (const h of headers) {
+    for (const line of byDoc.get(h.nomor) ?? []) {
+      result.push({ ...h, ...line });
+    }
+  }
+  return result;
 };
 
 module.exports = {

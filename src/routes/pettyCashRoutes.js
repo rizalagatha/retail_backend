@@ -48,6 +48,11 @@ router.put(
   verifyToken,
   pettyCashController.rejectSinglePc,
 );
+router.get(
+  "/export-details",
+  verifyToken,
+  pettyCashController.getExportDetails,
+);
 
 router.put("/submit/:nomor", verifyToken, pettyCashController.submitData);
 

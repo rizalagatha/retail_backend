@@ -4,7 +4,7 @@ const pool = require("../config/database"); // Import Pool untuk Snapshot
 
 const getList = async (req, res) => {
   try {
-    const data = await service.getList(req.query);
+    const data = await service.getList(req.query, req.user);
     res.json(data);
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -14,7 +14,7 @@ const getList = async (req, res) => {
 const getDetails = async (req, res) => {
   try {
     const { nomor } = req.params;
-    const data = await service.getDetails(nomor);
+    const data = await service.getDetails(req.params.nomor, req.user);
     res.json(data);
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -32,7 +32,7 @@ const remove = async (req, res) => {
       // A. Ambil Header
       const [headerRows] = await pool.query(
         "SELECT * FROM tpacking_list_hdr WHERE pl_nomor = ?",
-        [nomor]
+        [nomor],
       );
 
       if (headerRows.length > 0) {
@@ -41,13 +41,13 @@ const remove = async (req, res) => {
         // B. Ambil Detail (Gunakan pld_nomor)
         const [detailRows] = await pool.query(
           "SELECT * FROM tpacking_list_dtl WHERE pld_nomor = ? ORDER BY pld_kode",
-          [nomor]
+          [nomor],
         );
 
         // C. Gabungkan
         oldData = {
           ...header,
-          items: detailRows
+          items: detailRows,
         };
       }
     } catch (e) {
@@ -61,12 +61,12 @@ const remove = async (req, res) => {
     if (oldData) {
       auditService.logActivity(
         req,
-        "DELETE",            // Action
-        "PACKING_LIST",      // Module
-        nomor,               // Target ID
-        oldData,             // Data Lama (Header + Items)
-        null,                // Data Baru (Null)
-        `Menghapus Packing List (Tujuan: ${oldData.pl_cab_tujuan || "Unknown"})`
+        "DELETE", // Action
+        "PACKING_LIST", // Module
+        nomor, // Target ID
+        oldData, // Data Lama (Header + Items)
+        null, // Data Baru (Null)
+        `Menghapus Packing List (Tujuan: ${oldData.pl_cab_tujuan || "Unknown"})`,
       );
     }
 
@@ -84,7 +84,7 @@ const exportDetails = async (req, res) => {
       cabang: req.query.cabang,
       kodeBarang: req.query.kodeBarang || "",
     };
-    const data = await service.exportDetails(filters);
+    const data = await service.exportDetails(filters, req.user);
     res.json(data);
   } catch (error) {
     res.status(500).json({ message: error.message });

@@ -112,6 +112,184 @@ const distributeOverpaymentToInvoices = (rows) => {
   return rows;
 };
 
+const INVOICE_FIELD_MAP = {
+  // -- Header Utama --
+  Nomor: "h.inv_nomor",
+  Tanggal: "h.inv_tanggal",
+  Posting: `(CASE 
+                WHEN EXISTS (SELECT 1 FROM finance.tjurnal j WHERE j.jur_nomor = h.inv_nomor) THEN 'SUDAH' 
+                ELSE 'BELUM' 
+              END)`,
+  NomorSO: "h.inv_nomor_so",
+  TglSO: "o.so_tanggal",
+  Top: "h.inv_top",
+  // -- Keuangan --
+  Diskon: "h.inv_disc",
+  Dp: "h.inv_dp",
+  Biayakirim: "h.inv_bkrm",
+  RpRetur: "h.inv_rj_rp",
+  NoRetur: "h.inv_rj_nomor",
+  // -- Customer --
+  Kdcus: "h.inv_cus_kode",
+  Customer: "COALESCE(k.kar_nama, c.cus_nama)",
+  Nama: "COALESCE(k.kar_nama, c.cus_nama)",
+  Alamat: "COALESCE(k.kar_alamat, c.cus_alamat)",
+  Kota: "c.cus_kota",
+  Telp: "c.cus_telp",
+  Hp: "h.inv_mem_hp",
+  Member: "h.inv_mem_nama",
+  Level: "lvl.level_nama",
+  // -- Pembayaran --
+  RpTunai: "h.inv_rptunai",
+  RpVoucher: "h.inv_rpvoucher",
+  RpTransfer: "h.inv_rpcard",
+  NoVoucher: "h.inv_novoucher",
+  NoSetoran: "h.inv_nosetor",
+  NoRekening: "rek.rek_rekening",
+  Akun: "sh.sh_akun",
+  TglTransfer: "sh.sh_tgltransfer",
+  // -- Status & System --
+  SC: "h.inv_sc",
+  Keterangan: "h.inv_ket",
+  Created: "h.date_create",
+  UserModified: "h.user_modified",
+  DateModified: "h.date_modified",
+  Prn: "h.inv_print",
+  Puas: "h.inv_puas",
+  Closing: "h.inv_closing",
+  // -- Marketplace --
+  Marketplace: "h.inv_mp_nama",
+  NoPesanan: "h.inv_mp_nomor_pesanan",
+  NoResi: "h.inv_mp_resi",
+};
+
+// Join yang dibutuhkan oleh INVOICE_FIELD_MAP + search (alias h harus tinv_hdr)
+const INVOICE_FILTER_JOINS = `
+  LEFT JOIN tcustomer c ON c.cus_kode = h.inv_cus_kode
+  LEFT JOIN hrd2.tkaryawan k ON k.kar_nik = h.inv_cus_kode
+  LEFT JOIN tcustomer_level lvl ON lvl.level_kode = h.inv_cus_level
+  LEFT JOIN tso_hdr o ON o.so_nomor = h.inv_nomor_so
+  LEFT JOIN tsetor_hdr sh ON sh.sh_nomor = h.inv_nosetor
+  LEFT JOIN finance.trekening rek ON rek.rek_kode = sh.sh_akun
+`;
+
+// Satu-satunya sumber filter: dipakai getList, count, export header, dan export detail
+// supaya hasil export selalu sama dengan data di halaman.
+const buildInvoiceFilter = ({
+  startDate,
+  endDate,
+  cabang,
+  status,
+  search,
+  columnFilters,
+}) => {
+  const params = [`${startDate} 00:00:00`, `${endDate} 23:59:59`];
+  let extra = "";
+
+  // 1. Cabang
+  const cab = (cabang || "").toUpperCase().trim();
+  if (cab && cab !== "ALL") {
+    extra += " AND h.inv_cab = ?";
+    params.push(cab);
+  }
+
+  // 2. Global search
+  if (search) {
+    extra += `
+      AND (
+        h.inv_nomor LIKE ? OR 
+        c.cus_nama LIKE ? OR 
+        h.inv_cus_kode LIKE ? OR
+        h.inv_nomor_so LIKE ?
+      )
+    `;
+    const term = `%${search}%`;
+    params.push(term, term, term, term);
+  }
+
+  // 3. Column filters (Excel-style)
+  if (columnFilters) {
+    try {
+      const filtersObj = JSON.parse(columnFilters);
+
+      for (const [key, filter] of Object.entries(filtersObj)) {
+        if (!Object.hasOwn(INVOICE_FIELD_MAP, key)) continue;
+        const dbField = INVOICE_FIELD_MAP[key];
+
+        if (
+          filter.type === "multi" &&
+          Array.isArray(filter.values) &&
+          filter.values.length > 0
+        ) {
+          extra += ` AND ${dbField} IN (${filter.values.map(() => "?").join(",")}) `;
+          params.push(...filter.values);
+        } else if (
+          filter.type === "custom" &&
+          filter.operator &&
+          filter.value !== undefined
+        ) {
+          const val = filter.value;
+          switch (filter.operator) {
+            case "=":
+              extra += ` AND ${dbField} = ? `;
+              params.push(val);
+              break;
+            case "!=":
+              extra += ` AND ${dbField} <> ? `;
+              params.push(val);
+              break;
+            case "contains":
+              extra += ` AND ${dbField} LIKE ? `;
+              params.push(`%${val}%`);
+              break;
+            case "starts":
+              extra += ` AND ${dbField} LIKE ? `;
+              params.push(`${val}%`);
+              break;
+            case "ends":
+              extra += ` AND ${dbField} LIKE ? `;
+              params.push(`%${val}`);
+              break;
+            case ">":
+            case ">=":
+            case "<":
+            case "<=":
+              extra += ` AND ${dbField} ${filter.operator} ? `;
+              params.push(val);
+              break;
+          }
+        }
+      }
+    } catch (e) {
+      console.error("Error parsing column filters:", e);
+    }
+  }
+
+  // 4. Status sisa piutang
+  if (status === "sisa_piutang" || status === "belum_lunas") {
+    extra += `
+      AND EXISTS (
+        SELECT 1 
+        FROM tpiutang_hdr ph
+        LEFT JOIN (
+            SELECT pd_ph_nomor, SUM(pd_debet) AS debet, SUM(pd_kredit) AS kredit
+            FROM tpiutang_dtl
+            GROUP BY pd_ph_nomor
+        ) pd ON pd.pd_ph_nomor = ph.ph_nomor
+        WHERE ph.ph_inv_nomor = h.inv_nomor
+        AND (IFNULL(pd.debet, 0) - IFNULL(pd.kredit, 0)) > 100
+      )
+    `;
+  }
+
+  return {
+    where: `h.inv_sts_pro = 0 AND h.inv_tanggal BETWEEN ? AND ? ${extra}`,
+    params,
+  };
+};
+
+const NOMINAL_SQL = `(COALESCE(DC.TotalItemNetto, 0) - COALESCE(h.inv_disc, 0) + h.inv_ppn + h.inv_bkrm - COALESCE(h.inv_mp_biaya_platform, 0))`;
+
 const getList = async (filters) => {
   const {
     startDate,
@@ -125,36 +303,14 @@ const getList = async (filters) => {
   } = filters;
 
   const offset = (page - 1) * limit;
-  const startDateTime = `${startDate} 00:00:00`;
-  const endDateTime = `${endDate} 23:59:59`;
-  const params = [startDateTime, endDateTime];
-
-  // 1. Filter Cabang
-  let cabangFilter = "";
-
-  // Tambahkan pengecekan: cabang !== "ALL"
-  let cab = (cabang || "").toUpperCase().trim();
-
-  // [PERBAIKAN]: Hapus cab !== "KDC"
-  if (cab && cab !== "ALL") {
-    cabangFilter = " AND h.inv_cab = ?";
-    params.push(cab);
-  }
-
-  // 2. Global Search (Tetap ada)
-  let searchFilter = "";
-  if (search) {
-    searchFilter = `
-      AND (
-        h.inv_nomor LIKE ? OR 
-        c.cus_nama LIKE ? OR 
-        h.inv_cus_kode LIKE ? OR
-        h.inv_nomor_so LIKE ?
-      )
-    `;
-    const term = `%${search}%`;
-    params.push(term, term, term, term);
-  }
+  const { where, params } = buildInvoiceFilter({
+    startDate,
+    endDate,
+    cabang,
+    status,
+    search,
+    columnFilters,
+  });
 
   // 3. [PENTING] Dynamic Column Filters (Excel-Style)
   let dynamicFilter = "";
@@ -319,26 +475,10 @@ const getList = async (filters) => {
     PagedInvoices AS (
         SELECT h.inv_nomor
         FROM tinv_hdr h
-        -- Join Customer & Karyawan (Untuk filter Nama)
-        LEFT JOIN tcustomer c ON c.cus_kode = h.inv_cus_kode
-        LEFT JOIN hrd2.tkaryawan k ON k.kar_nik = h.inv_cus_kode
-        LEFT JOIN tcustomer_level lvl ON lvl.level_kode = h.inv_cus_level
-        
-        -- Join SO (Untuk Tgl SO)
-        LEFT JOIN tso_hdr o ON o.so_nomor = h.inv_nomor_so
-        
-        -- Join Pembayaran (Untuk filter Rekening, Akun, Tgl Transfer)
-        LEFT JOIN tsetor_hdr sh ON sh.sh_nomor = h.inv_nosetor
-        LEFT JOIN finance.trekening rek ON rek.rek_kode = sh.sh_akun
-
-        WHERE h.inv_sts_pro = 0
-          AND h.inv_tanggal BETWEEN ? AND ?
-          ${cabangFilter}
-          ${searchFilter}
-          ${dynamicFilter}  -- <--- Filter Kolom disuntikkan di sini
-          ${piutangSubQuery}
+        ${INVOICE_FILTER_JOINS}
+        WHERE ${where}
         ORDER BY h.inv_tanggal DESC, h.inv_nomor DESC
-        LIMIT ? OFFSET ? 
+        LIMIT ? OFFSET ?
     ),
 
     -- [STEP 2] Ambil Data Lengkap (Sama seperti sebelumnya)
@@ -524,20 +664,10 @@ const getList = async (filters) => {
   // --- QUERY TOTAL (Untuk Pagination) ---
   // Kita harus duplicate logic JOIN PagedInvoices agar filter COUNT akurat
   const countQuery = `
-    SELECT COUNT(*) as total 
+    SELECT COUNT(*) AS total 
     FROM tinv_hdr h 
-    LEFT JOIN tcustomer c ON c.cus_kode = h.inv_cus_kode
-    LEFT JOIN hrd2.tkaryawan k ON k.kar_nik = h.inv_cus_kode
-    LEFT JOIN tcustomer_level lvl ON lvl.level_kode = h.inv_cus_level
-    LEFT JOIN tso_hdr o ON o.so_nomor = h.inv_nomor_so
-    LEFT JOIN tsetor_hdr sh ON sh.sh_nomor = h.inv_nosetor
-    LEFT JOIN finance.trekening rek ON rek.rek_kode = sh.sh_akun
-    WHERE h.inv_sts_pro = 0 
-      AND h.inv_tanggal BETWEEN ? AND ?
-      ${cabangFilter}
-      ${searchFilter}
-      ${dynamicFilter}
-      ${piutangSubQuery}
+    ${INVOICE_FILTER_JOINS}
+    WHERE ${where}
   `;
 
   // Params untuk count (buang 2 terakhir: limit & offset)
@@ -681,126 +811,35 @@ const remove = async (nomor, user) => {
 };
 
 const getExportHeader = async (filters) => {
-  const { startDate, endDate, cabang, status, search, columnFilters } = filters;
+  // Filter identik dengan getList (tanpa LIMIT/OFFSET)
+  const { where, params } = buildInvoiceFilter(filters);
 
-  // [PENTING] Jangan ambil variable 'page' atau 'limit' di sini.
-  // Kita ingin ambil SEMUA data.
-
-  // [SETUP PARAMS] Tambahkan jam agar index tanggal terbaca optimal & akurat
-  const startDateTime = `${startDate} 00:00:00`;
-  const endDateTime = `${endDate} 23:59:59`;
-  const params = [startDateTime, endDateTime];
-
-  // 1. Filter Cabang
-  let cabangFilter = "";
-
-  // [PERBAIKAN KUNCI]: Hapus syarat cabang !== "KDC"
-  if (cabang && cabang !== "ALL") {
-    cabangFilter = " AND h.inv_cab = ?";
-    params.push(cabang);
-  }
-  // 2. Global Search
-  let searchFilter = "";
-  if (search) {
-    searchFilter = `
-      AND (
-        h.inv_nomor LIKE ? OR 
-        c.cus_nama LIKE ? OR 
-        h.inv_cus_kode LIKE ? OR
-        h.inv_nomor_so LIKE ?
-      )
-    `;
-    const term = `%${search}%`;
-    params.push(term, term, term, term);
-  }
-
-  // 3. Dynamic Column Filters
-  let dynamicFilter = "";
-  if (columnFilters) {
-    try {
-      const filtersObj = JSON.parse(columnFilters);
-      // Mapping field disederhanakan untuk header
-      const fieldMap = {
-        Nomor: "h.inv_nomor",
-        Customer: "c.cus_nama",
-        Kdcus: "h.inv_cus_kode",
-        NomorSO: "h.inv_nomor_so",
-      };
-
-      for (const [key, filter] of Object.entries(filtersObj)) {
-        let dbField = fieldMap[key];
-        if (!dbField) continue;
-        if (filter.type === "multi" && filter.values?.length) {
-          dynamicFilter += ` AND ${dbField} IN (${filter.values
-            .map(() => "?")
-            .join(",")}) `;
-          params.push(...filter.values);
-        } else if (filter.type === "custom" && filter.value !== undefined) {
-          const val = filter.value;
-          switch (filter.operator) {
-            case "=":
-              dynamicFilter += ` AND ${dbField} = ? `;
-              params.push(val);
-              break;
-            case "contains":
-              dynamicFilter += ` AND ${dbField} LIKE ? `;
-              params.push(`%${val}%`);
-              break;
-          }
-        }
-      }
-    } catch (e) {}
-  }
-
-  // 4. Status Filter Clause (Sisa Piutang)
-  let piutangSubQuery = "";
-  if (status === "sisa_piutang" || status === "belum_lunas") {
-    piutangSubQuery = `
-      AND EXISTS (
-        SELECT 1 FROM tpiutang_hdr ph
-        LEFT JOIN (
-            SELECT pd_ph_nomor, SUM(pd_debet) as debet, SUM(pd_kredit) as kredit
-            FROM tpiutang_dtl GROUP BY pd_ph_nomor
-        ) pd ON pd.pd_ph_nomor = ph.ph_nomor
-        WHERE ph.ph_inv_nomor = h.inv_nomor
-        AND (IFNULL(pd.debet, 0) - IFNULL(pd.kredit, 0)) > 100
-      )
-    `;
-  }
-
-  // 5. Query Utama (CTE)
-  // [FIX] Hapus LIMIT ? OFFSET ? di dalam PagedInvoices dan ganti nama CTE biar tidak bingung
   const query = `
     WITH 
     BaseInvoices AS (
         SELECT h.inv_nomor
         FROM tinv_hdr h
-        LEFT JOIN tcustomer c ON c.cus_kode = h.inv_cus_kode
-        LEFT JOIN hrd2.tkaryawan k ON k.kar_nik = h.inv_cus_kode
-        LEFT JOIN tso_hdr o ON o.so_nomor = h.inv_nomor_so
-        WHERE h.inv_sts_pro = 0
-          -- Gunakan format DateTime lengkap agar index jalan
-          AND h.inv_tanggal BETWEEN ? AND ?
-          ${cabangFilter}
-          ${searchFilter}
-          ${dynamicFilter}
-          ${piutangSubQuery}
-        -- [PENTING] TIDAK ADA LIMIT DI SINI
+        ${INVOICE_FILTER_JOINS}
+        WHERE ${where}
     ),
 
-    -- Hitung Total Item
     DetailCalc AS (
         SELECT d.invd_inv_nomor,
-          SUM((d.invd_jumlah * d.invd_harga) - (d.invd_jumlah * d.invd_diskon)) as TotalItemNetto,
-          SUM(d.invd_jumlah * d.invd_diskon) as TotalItemDiscount
+          SUM((d.invd_jumlah * d.invd_harga) - (d.invd_jumlah * d.invd_diskon)) AS TotalItemNetto,
+          SUM(d.invd_jumlah * d.invd_diskon) AS TotalItemDiscount
         FROM tinv_dtl d
         INNER JOIN BaseInvoices fb ON fb.inv_nomor = d.invd_inv_nomor
         GROUP BY d.invd_inv_nomor
     ),
 
-    -- Hitung Saldo Piutang
     PiutangReal AS (
-        SELECT ph.ph_inv_nomor, (SUM(pd.pd_debet) - SUM(pd.pd_kredit)) AS SaldoAkhir
+        SELECT 
+            ph.ph_inv_nomor,
+            (SUM(pd.pd_debet) - SUM(pd.pd_kredit)) AS SaldoAkhir,
+            SUM(CASE 
+                WHEN pd.pd_uraian NOT LIKE 'Retur Online%' 
+                 AND pd.pd_uraian <> 'Pembayaran Retur'
+                THEN pd.pd_kredit ELSE 0 END) AS TotalBayarUang
         FROM tpiutang_hdr ph
         INNER JOIN BaseInvoices fb ON fb.inv_nomor = ph.ph_inv_nomor
         JOIN tpiutang_dtl pd ON pd.pd_ph_nomor = ph.ph_nomor
@@ -814,34 +853,22 @@ const getExportHeader = async (filters) => {
         DATE_FORMAT(o.so_tanggal, '%Y-%m-%d') AS 'Tgl SO',
         h.inv_top AS 'TOP',
         DATE_FORMAT(DATE_ADD(h.inv_tanggal, INTERVAL h.inv_top DAY), '%Y-%m-%d') AS 'Jatuh Tempo',
-        
-        -- Customer
+
         h.inv_cus_kode AS 'Kode Customer',
-        COALESCE(k.kar_nama, c.cus_nama, 'KARYAWAN') AS 'Nama Customer',
+        COALESCE(k.kar_nama, c.cus_nama, 'KARYAWAN (Cek NIK)') AS 'Nama Customer',
         c.cus_kota AS 'Kota',
 
-        (COALESCE(DC.TotalItemNetto, 0) + h.inv_disc + h.inv_ppn + h.inv_bkrm - COALESCE(h.inv_mp_biaya_platform, 0)) AS 'Total Sebelum Diskon',
-
-        -- Keuangan
-        h.inv_disc AS 'Diskon',
+        -- Rumus sama persis dengan getList
+        (COALESCE(DC.TotalItemNetto, 0) + COALESCE(DC.TotalItemDiscount, 0) + h.inv_ppn + h.inv_bkrm - COALESCE(h.inv_mp_biaya_platform, 0)) AS 'Total Sebelum Diskon',
+        (COALESCE(DC.TotalItemDiscount, 0) + COALESCE(h.inv_disc, 0)) AS 'Diskon',
         h.inv_dp AS 'DP',
         h.inv_bkrm AS 'Biaya Kirim',
         h.inv_mp_biaya_platform AS 'Biaya Platform',
+        ${NOMINAL_SQL} AS 'Nominal',
+        COALESCE(PR.TotalBayarUang, 0) AS 'Bayar',
 
-        -- Nominal Netto
-        (COALESCE(DC.TotalItemNetto, 0) - COALESCE(h.inv_disc, 0) + h.inv_ppn + h.inv_bkrm - COALESCE(h.inv_mp_biaya_platform, 0)) AS 'Nominal',
-
-        -- Bayar
-        (
-           (COALESCE(DC.TotalItemNetto, 0) - COALESCE(h.inv_disc, 0) + h.inv_ppn + h.inv_bkrm - COALESCE(h.inv_mp_biaya_platform, 0)) 
-           - 
-           IF(COALESCE(PR.SaldoAkhir, 0) < 0, 0, COALESCE(PR.SaldoAkhir, (COALESCE(DC.TotalItemNetto, 0) - COALESCE(h.inv_disc, 0) + h.inv_ppn + h.inv_bkrm - COALESCE(h.inv_mp_biaya_platform, 0))))
-        ) AS 'Bayar',
-
-        -- Sisa Piutang
-        IF(COALESCE(PR.SaldoAkhir, 0) < 0, 0, 
-           COALESCE(PR.SaldoAkhir, (COALESCE(DC.TotalItemNetto, 0) - COALESCE(h.inv_disc, 0) + h.inv_ppn + h.inv_bkrm - COALESCE(h.inv_mp_biaya_platform, 0)))
-        ) AS 'Sisa Piutang'
+        -- Mentah (bisa negatif), didistribusikan FIFO di JS seperti getList
+        COALESCE(PR.SaldoAkhir, ${NOMINAL_SQL}) AS SisaPiutangRaw
 
     FROM tinv_hdr h
     INNER JOIN BaseInvoices fb ON fb.inv_nomor = h.inv_nomor
@@ -850,189 +877,61 @@ const getExportHeader = async (filters) => {
     LEFT JOIN tso_hdr o ON o.so_nomor = h.inv_nomor_so
     LEFT JOIN DetailCalc DC ON DC.invd_inv_nomor = h.inv_nomor
     LEFT JOIN PiutangReal PR ON PR.ph_inv_nomor = h.inv_nomor
-    
     ORDER BY h.inv_tanggal DESC, h.inv_nomor DESC;
   `;
 
-  // [PENTING] Jangan push limit & offset ke params
-  // params.push(limit, offset); <-- JANGAN ADA INI
-
   const [rows] = await pool.query(query, params);
+
+  // Distribusi overpayment di SELURUH hasil export (bukan per halaman)
+  rows.forEach((r) => {
+    r.Kdcus = r["Kode Customer"];
+  });
+  distributeOverpaymentToInvoices(rows);
+  rows.forEach((r) => {
+    r["Sisa Piutang"] = r.SisaPiutang;
+    delete r.SisaPiutang;
+    delete r.Kdcus;
+  });
+
   return rows;
 };
 
 const getExportDetails = async (filters) => {
-  const { startDate, endDate, cabang, status, search, columnFilters } = filters;
-
-  // 1. Params Dasar (Tanggal)
-  const params = [startDate, endDate];
-
-  // 2. Filter Cabang
-  let branchFilter = "";
-
-  // [PERBAIKAN KUNCI]: Hapus syarat cabang !== "KDC"
-  if (cabang && cabang !== "ALL") {
-    branchFilter = " AND h.inv_cab = ? ";
-    params.push(cabang);
-  }
-  // 3. Filter Pencarian Global
-  let searchFilter = "";
-  if (search) {
-    searchFilter = `
-      AND (
-        h.inv_nomor LIKE ? OR 
-        c.cus_nama LIKE ? OR 
-        h.inv_cus_kode LIKE ? OR
-        h.inv_nomor_so LIKE ?
-      )
-    `;
-    const term = `%${search}%`;
-    params.push(term, term, term, term);
-  }
-
-  // 4. Dynamic Column Filters (Sesuai key di header Vue)
-  let dynamicFilter = "";
-  if (columnFilters) {
-    try {
-      const filtersObj = JSON.parse(columnFilters);
-
-      const fieldMap = {
-        Nomor: "h.inv_nomor",
-        Kdcus: "h.inv_cus_kode",
-        Nama: "c.cus_nama",
-        Marketplace: "h.inv_is_marketplace",
-        NoPesanan: "h.inv_mp_nomor_pesanan",
-        NoResi: "h.inv_mp_resi",
-        Posting: "h.inv_sts_pro",
-        NomorSO: "h.inv_nomor_so",
-        Top: "h.inv_top",
-        Alamat: "c.cus_alamat",
-        Kota: "c.cus_kota",
-        Telp: "c.cus_telp",
-        Level: "l.level_nama",
-        Hp: "h.inv_mem_hp",
-        Member: "h.inv_mem_nama",
-        Keterangan: "h.inv_ket",
-        NoVoucher: "h.inv_novoucher",
-        NoSetoran: "h.inv_nosetor",
-        SC: "h.inv_sc",
-      };
-
-      for (const [key, filter] of Object.entries(filtersObj)) {
-        let dbField = fieldMap[key];
-        if (!dbField) continue;
-
-        if (
-          filter.type === "multi" &&
-          Array.isArray(filter.values) &&
-          filter.values.length > 0
-        ) {
-          const placeholders = filter.values.map(() => "?").join(",");
-          dynamicFilter += ` AND ${dbField} IN (${placeholders}) `;
-          params.push(...filter.values);
-        } else if (
-          filter.type === "custom" &&
-          filter.operator &&
-          filter.value !== undefined
-        ) {
-          const val = filter.value;
-          switch (filter.operator) {
-            case "=":
-              dynamicFilter += ` AND ${dbField} = ? `;
-              params.push(val);
-              break;
-            case "!=":
-              dynamicFilter += ` AND ${dbField} != ? `;
-              params.push(val);
-              break;
-            case ">":
-            case ">=":
-            case "<":
-            case "<=":
-              dynamicFilter += ` AND ${dbField} ${filter.operator} ? `;
-              params.push(val);
-              break;
-            case "contains":
-              dynamicFilter += ` AND ${dbField} LIKE ? `;
-              params.push(`%${val}%`);
-              break;
-            case "starts":
-              dynamicFilter += ` AND ${dbField} LIKE ? `;
-              params.push(`${val}%`);
-              break;
-            case "ends":
-              dynamicFilter += ` AND ${dbField} LIKE ? `;
-              params.push(`%${val}`);
-              break;
-          }
-        }
-      }
-    } catch (e) {
-      console.warn("Failed to parse columnFilters:", e);
-    }
-  }
-
-  // 5. Filter Sisa Piutang
-  let piutangSubQuery = "";
-  if (status === "sisa_piutang" || status === "belum_lunas") {
-    piutangSubQuery = `
-      AND EXISTS (
-        SELECT 1 
-        FROM tpiutang_hdr ph
-        LEFT JOIN (
-            SELECT pd_ph_nomor, SUM(pd_debet) as debet, SUM(pd_kredit) as kredit
-            FROM tpiutang_dtl
-            GROUP BY pd_ph_nomor
-        ) pd ON pd.pd_ph_nomor = ph.ph_nomor
-        WHERE ph.ph_inv_nomor = h.inv_nomor
-        AND (IFNULL(pd.debet, 0) - IFNULL(pd.kredit, 0)) > 100
-      )
-    `;
-  }
+  // Filter identik dengan getList
+  const { where, params } = buildInvoiceFilter(filters);
 
   const query = `
-        SELECT 
-            h.inv_nomor AS 'Nomor Invoice',
-            DATE_FORMAT(h.inv_tanggal, '%Y-%m-%d') AS 'Tanggal',
-            h.inv_nomor_so AS 'Nomor SO',
-            c.cus_nama AS 'Customer',
-            d.invd_kode AS 'Kode Barang',
-            
-            -- [PERBAIKAN] Gunakan COALESCE untuk fallback nama DTF jika tabel reguler kosong
-            COALESCE(
-              NULLIF(TRIM(CONCAT(
-                IFNULL(a.brg_jeniskaos,''), " ", 
-                IFNULL(a.brg_tipe,''), " ", 
-                IFNULL(a.brg_lengan,''), " ", 
-                IFNULL(a.brg_jeniskain,''), " ", 
-                IFNULL(a.brg_warna,'')
-              )), ''),
-              f.sd_nama,
-              d.invd_kode
-            ) AS 'Nama Barang',
-            
-            d.invd_ukuran AS 'Ukuran',
-            d.invd_jumlah AS 'Jumlah',
-            d.invd_harga AS 'Harga',
-            (d.invd_jumlah * d.invd_harga) AS 'Total Sebelum Diskon',
-            d.invd_diskon AS 'Diskon Rp',
-            (d.invd_jumlah * (d.invd_harga - d.invd_diskon)) AS 'Total'
-
-        FROM tinv_hdr h
-        JOIN tinv_dtl d ON h.inv_nomor = d.invd_inv_nomor
-        LEFT JOIN tcustomer c ON c.cus_kode = h.inv_cus_kode
-        LEFT JOIN tbarangdc a ON a.brg_kode = d.invd_kode
-        LEFT JOIN tsodtf_hdr f ON f.sd_nomor = d.invd_kode -- [BARU] Join ke SO DTF
-
-        WHERE h.inv_sts_pro = 0
-          AND DATE(h.inv_tanggal) BETWEEN ? AND ?
-          ${branchFilter}
-          ${searchFilter}
-          ${dynamicFilter}
-          ${piutangSubQuery} 
-          
-        ORDER BY h.inv_nomor, d.invd_nourut;
-    `;
+    SELECT 
+        h.inv_nomor AS 'Nomor Invoice',
+        DATE_FORMAT(h.inv_tanggal, '%Y-%m-%d') AS 'Tanggal',
+        h.inv_nomor_so AS 'Nomor SO',
+        COALESCE(k.kar_nama, c.cus_nama) AS 'Customer',
+        d.invd_kode AS 'Kode Barang',
+        COALESCE(
+          NULLIF(TRIM(CONCAT(
+            IFNULL(a.brg_jeniskaos,''), " ", 
+            IFNULL(a.brg_tipe,''), " ", 
+            IFNULL(a.brg_lengan,''), " ", 
+            IFNULL(a.brg_jeniskain,''), " ", 
+            IFNULL(a.brg_warna,'')
+          )), ''),
+          f.sd_nama,
+          d.invd_kode
+        ) AS 'Nama Barang',
+        d.invd_ukuran AS 'Ukuran',
+        d.invd_jumlah AS 'Jumlah',
+        d.invd_harga AS 'Harga',
+        (d.invd_jumlah * d.invd_harga) AS 'Total Sebelum Diskon',
+        d.invd_diskon AS 'Diskon Rp',
+        (d.invd_jumlah * (d.invd_harga - d.invd_diskon)) AS 'Total'
+    FROM tinv_hdr h
+    JOIN tinv_dtl d ON h.inv_nomor = d.invd_inv_nomor
+    ${INVOICE_FILTER_JOINS}
+    LEFT JOIN tbarangdc a ON a.brg_kode = d.invd_kode
+    LEFT JOIN tsodtf_hdr f ON f.sd_nomor = d.invd_kode
+    WHERE ${where}
+    ORDER BY h.inv_nomor, d.invd_nourut;
+  `;
 
   const [rows] = await pool.query(query, params);
   return rows;

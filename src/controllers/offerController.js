@@ -136,17 +136,24 @@ const deleteOffer = async (req, res) => {
   }
 };
 
-// [AUDIT TRAIL DITERAPKAN DI SINI]
 const closeOffer = async (req, res) => {
   try {
-    const { nomor, alasan } = req.body;
-    if (!nomor || !alasan) {
-      return res.status(400).json({ message: "Nomor dan alasan diperlukan." });
+    const { nomor, alasan, kelompok, catatan, authNomor } = req.body;
+    if (!nomor || !alasan || !kelompok || !authNomor) {
+      return res
+        .status(400)
+        .json({
+          message: "Nomor, kelompok, alasan, dan otorisasi diperlukan.",
+        });
     }
 
-    // Langsung proses tanpa snapshot dan tanpa logActivity
-    const result = await offerService.closeOffer(nomor, alasan);
-
+    const result = await offerService.closeOffer(
+      nomor,
+      alasan,
+      kelompok,
+      catatan,
+      authNomor,
+    );
     res.json(result);
   } catch (error) {
     res.status(500).json({ message: error.message });

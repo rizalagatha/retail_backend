@@ -4,7 +4,7 @@ const pool = require("../config/database"); // Import Pool untuk Snapshot
 
 const getList = async (req, res) => {
   try {
-    const data = await suratJalanService.getList(req.query);
+    const data = await suratJalanService.getList(req.query, req.user);
     res.json(data);
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -14,7 +14,7 @@ const getList = async (req, res) => {
 const getDetails = async (req, res) => {
   try {
     const { nomor } = req.params;
-    const data = await suratJalanService.getDetails(nomor);
+    const data = await suratJalanService.getDetails(nomor, req.user);
     res.json(data);
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -32,7 +32,7 @@ const remove = async (req, res) => {
       // A. Ambil Header
       const [headerRows] = await pool.query(
         "SELECT * FROM tdc_sj_hdr WHERE sj_nomor = ?",
-        [nomor]
+        [nomor],
       );
 
       if (headerRows.length > 0) {
@@ -41,13 +41,13 @@ const remove = async (req, res) => {
         // B. Ambil Detail (Gunakan sjd_nomor)
         const [detailRows] = await pool.query(
           "SELECT * FROM tdc_sj_dtl WHERE sjd_nomor = ? ORDER BY sjd_kode",
-          [nomor]
+          [nomor],
         );
 
         // C. Gabungkan
         oldData = {
           ...header,
-          items: detailRows
+          items: detailRows,
         };
       }
     } catch (e) {
@@ -61,12 +61,12 @@ const remove = async (req, res) => {
     if (oldData) {
       auditService.logActivity(
         req,
-        "DELETE",            // Action
-        "SURAT_JALAN",       // Module
-        nomor,               // Target ID
-        oldData,             // Data Lama (Header + Items)
-        null,                // Data Baru (Null)
-        `Menghapus Surat Jalan (Ke Store: ${oldData.sj_kecab || "Unknown"})`
+        "DELETE", // Action
+        "SURAT_JALAN", // Module
+        nomor, // Target ID
+        oldData, // Data Lama (Header + Items)
+        null, // Data Baru (Null)
+        `Menghapus Surat Jalan (Ke Store: ${oldData.sj_kecab || "Unknown"})`,
       );
     }
 
@@ -106,7 +106,7 @@ const submitRequest = async (req, res) => {
       targetId,
       null, // Old Data (tidak relevan/bisa kosong)
       payload, // Data Baru (alasan, keterangan, dll)
-      `Request Edit Surat Jalan (Alasan: ${payload.alasan})`
+      `Request Edit Surat Jalan (Alasan: ${payload.alasan})`,
     );
 
     res.json(result);
@@ -134,7 +134,7 @@ const exportDetails = async (req, res) => {
       kodeBarang: req.query.kodeBarang || "",
     };
 
-    const data = await suratJalanService.exportDetails(filters);
+    const data = await suratJalanService.exportDetails(filters, req.user);
     res.json(data);
   } catch (error) {
     console.error("❌ Export Error:", error);

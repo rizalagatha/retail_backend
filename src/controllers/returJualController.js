@@ -40,7 +40,7 @@ const remove = async (req, res) => {
       // A. Get Header
       const [headerRows] = await pool.query(
         "SELECT * FROM trj_hdr WHERE rj_nomor = ?",
-        [nomor]
+        [nomor],
       );
 
       if (headerRows.length > 0) {
@@ -49,13 +49,13 @@ const remove = async (req, res) => {
         // B. Get Detail (Use rjd_nomor)
         const [detailRows] = await pool.query(
           "SELECT * FROM trj_dtl WHERE rjd_nomor = ? ORDER BY rjd_nourut", // Order by sequence
-          [nomor]
+          [nomor],
         );
 
         // C. Combine
         oldData = {
           ...header,
-          items: detailRows
+          items: detailRows,
         };
       }
     } catch (e) {
@@ -69,12 +69,12 @@ const remove = async (req, res) => {
     if (oldData) {
       auditService.logActivity(
         req,
-        "DELETE",            // Action
-        "RETUR_JUAL",        // Module
-        nomor,               // Target ID
-        oldData,             // Old Data (Snapshot)
-        null,                // New Data (Null because deleted)
-        `Menghapus Retur Jual (Customer: ${oldData.rj_cus_kode || "Unknown"})`
+        "DELETE", // Action
+        "RETUR_JUAL", // Module
+        nomor, // Target ID
+        oldData, // Old Data (Snapshot)
+        null, // New Data (Null because deleted)
+        `Menghapus Retur Jual (Customer: ${oldData.rj_cus_kode || "Unknown"})`,
       );
     }
 

@@ -1,9 +1,30 @@
 const pool = require("../config/database");
 
-const getList = async (filters, user) => {
-  const { startDate, endDate, cabang } = filters;
+// Satu sumber filter untuk getList & getExportDetails.
+// Alias wajib: h = trbdc_hdr
+const buildReturFilter = ({ startDate, endDate, cabang }, user) => {
+  // Non-KDC dipaksa ke cabangnya sendiri; KDC boleh pilih cabang atau ALL
+  const cab = user?.cabang === "KDC" ? cabang : user?.cabang;
 
-  // Query Master dari Delphi
+  const clauses = [];
+  const params = [];
+
+  if (cab !== "ALL") {
+    clauses.push("h.rb_cab = ?");
+    params.push(cab ?? ""); // kosong => tidak ada hasil, bukan semua cabang
+  }
+
+  // Aman untuk DATE maupun DATETIME
+  clauses.push("h.rb_tanggal >= ?");
+  clauses.push("h.rb_tanggal < DATE_ADD(?, INTERVAL 1 DAY)");
+  params.push(startDate, endDate);
+
+  return { where: clauses.join(" AND "), params };
+};
+
+const getList = async (filters, user) => {
+  const { where, params } = buildReturFilter(filters, user);
+
   const query = `
     SELECT 
       h.rb_nomor AS nomor,
@@ -18,12 +39,9 @@ const getList = async (filters, user) => {
     FROM trbdc_hdr h
     LEFT JOIN tdcrb_hdr t ON t.rb_nomor = h.rb_noterima
     LEFT JOIN tgudang g ON g.gdg_kode = h.rb_kecab
-    WHERE 
-      h.rb_cab = ? 
-        AND h.rb_tanggal BETWEEN ? AND ?
+    WHERE ${where}
     ORDER BY h.rb_tanggal DESC, h.rb_nomor DESC;
   `;
-  const params = [cabang, startDate, endDate];
   const [rows] = await pool.query(query, params);
   return rows;
 };
@@ -83,28 +101,7 @@ const remove = async (nomor, user) => {
 };
 
 const getExportDetails = async (filters, user) => {
-  const { startDate, endDate, cabang } = filters;
-
-  let whereClauses = [];
-  let params = [];
-
-  // 1. Filter Cabang
-  // Jika user adalah KDC, cek filter dari frontend
-  if (user.cabang === "KDC") {
-    if (cabang && cabang !== "ALL") {
-      whereClauses.push("h.rb_cab = ?");
-      params.push(cabang);
-    }
-    // Jika ALL, tidak perlu filter cabang (ambil semua)
-  } else {
-    // Jika user adalah Cabang (Store), paksa filter ke cabangnya sendiri
-    whereClauses.push("h.rb_cab = ?");
-    params.push(user.cabang);
-  }
-
-  // 2. Filter Tanggal (Gunakan DATE agar jam diabaikan)
-  whereClauses.push("DATE(h.rb_tanggal) BETWEEN ? AND ?");
-  params.push(startDate, endDate);
+  const { where, params } = buildReturFilter(filters, user);
 
   const query = `
     SELECT 
@@ -117,14 +114,19 @@ const getExportDetails = async (filters, user) => {
       d.rbd_kode AS 'Kode Barang',
       TRIM(CONCAT(a.brg_jeniskaos, " ", a.brg_tipe, " ", a.brg_lengan, " ", a.brg_jeniskain, " ", a.brg_warna)) AS 'Nama Barang',
       d.rbd_ukuran AS 'Ukuran',
-      d.rbd_jumlah AS 'Jumlah'
+      IF(d.rbd_input <> 0, d.rbd_input, d.rbd_jumlah) AS 'Jumlah',
+      IFNULL(r.rbd_jumlah, 0) AS 'Terima',
+      (IFNULL(r.rbd_jumlah, 0) - IF(d.rbd_input <> 0, d.rbd_input, d.rbd_jumlah)) AS 'Selisih'
     FROM trbdc_hdr h
     INNER JOIN trbdc_dtl d ON d.rbd_nomor = h.rb_nomor
+    LEFT JOIN tdcrb_dtl r ON r.rbd_nomor = h.rb_noterima 
+                         AND r.rbd_kode = d.rbd_kode 
+                         AND r.rbd_ukuran = d.rbd_ukuran
     LEFT JOIN tgudang f ON f.gdg_kode = h.rb_cab
     LEFT JOIN tgudang g ON g.gdg_kode = h.rb_kecab
     LEFT JOIN tbarangdc a ON a.brg_kode = d.rbd_kode
-    WHERE ${whereClauses.join(" AND ")}
-    ORDER BY h.rb_tanggal, h.rb_nomor;
+    WHERE ${where}
+    ORDER BY h.rb_tanggal, h.rb_nomor, d.rbd_kode, d.rbd_ukuran;
   `;
 
   const [rows] = await pool.query(query, params);

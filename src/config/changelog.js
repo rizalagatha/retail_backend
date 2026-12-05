@@ -1,4 +1,22 @@
 const changelogs = {
+  "1.5.11": {
+    date: "2026-12-05",
+    changes: [
+      {
+        title: "Pembaruan",
+        items: [
+          "Penambahan Kolom Timestamp STBJ pada menu Terima STBJ.",
+          "Tambahan Pengkategorian pada saat Close Penawaran, di samping alasan close yang diinputkan oleh SC.",
+          "Perbaikan export data pada semua halaman, agar dapat export semua baris data.",
+          "Pada saat input Petty Cash dan memilih kategori BIAYA POS dan PENGIRIMAN, wajib mereferensikan nomor Invoice atau nomor Mutasi Antar Store Kirim.",
+          "Limit Pembuatan Invoice KPR, terdapat pengecekan untuk customer yang memiliki invoice belum lunas lebih dari 90 hari/3 bulan, dan ketika simpan invoice baru harus melalui otorisasi Manager.",
+          "Perbaikan Dashboard Stok Kosong dan Stok Kosong Fast Moving agar mengecualikan kode barang kategori PESANAN dan cabang KON, SL1, dan K04.",
+          "Penambahan kolom Qty Minta dan Qty Terima beserta persentase penerimaan pada halaman Minta Barang ke DC.",
+          "Penambahan rekap penerimaan per minggu dan per bulan pada halaman browse Terima STBJ, melalui tombol Rekap.",
+        ],
+      },
+    ],
+  },
   "1.5.10": {
     date: "2026-10-24",
     changes: [

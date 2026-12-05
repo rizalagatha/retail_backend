@@ -279,6 +279,7 @@ const authPinService = {
       "MUTASI_KIRIM",
       "REFUND",
       "PROFORMA",
+      "OVERDUE_90",
     ];
 
     if (userCabang === "KDC") {
@@ -356,6 +357,7 @@ const authPinService = {
       MUTASI_KIRIM: ["DARUL", "ESTU"],
       REFUND: ["ESTU"],
       PROFORMA: ["HARIS"],
+      OVERDUE_90: ["DARUL", "HARIS"],
     };
     const approverSah = aturanApprover[o_jenis];
     if (approverSah) {

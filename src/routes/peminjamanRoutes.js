@@ -13,7 +13,7 @@ router.get(
   "/",
   verifyToken,
   checkPermission(MENU_ID, "view"),
-  controller.getList
+  controller.getList,
 );
 
 // Ambil Detail Peminjaman (Expand/Edit)
@@ -21,7 +21,14 @@ router.get(
   "/details",
   verifyToken,
   checkPermission(MENU_ID, "view"),
-  controller.getDetails
+  controller.getDetails,
+);
+
+router.get(
+  "/export-details",
+  verifyToken,
+  checkPermission(MENU_ID, "view"),
+  controller.getExportDetails,
 );
 
 // Lookup Barang (Sama seperti Ambil Barang)
@@ -29,7 +36,7 @@ router.get(
   "/lookup/products",
   verifyToken,
   checkPermission(MENU_ID, "view"),
-  controller.lookupProducts
+  controller.lookupProducts,
 );
 
 // Simpan Peminjaman Baru atau Update
@@ -37,7 +44,7 @@ router.post(
   "/save",
   verifyToken,
   checkPermission(MENU_ID, "insert"),
-  controller.savePeminjaman
+  controller.savePeminjaman,
 );
 
 // Hapus Peminjaman
@@ -45,7 +52,7 @@ router.delete(
   "/:nomor",
   verifyToken,
   checkPermission(MENU_ID, "delete"),
-  controller.deletePeminjaman
+  controller.deletePeminjaman,
 );
 
 module.exports = router;

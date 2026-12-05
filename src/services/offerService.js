@@ -1,21 +1,22 @@
 const pool = require("../config/database");
 const { format } = require("date-fns");
 
-const getOffers = async (startDate, endDate, cabang) => {
-  let params = [startDate, endDate];
-  let branchFilter = "";
-
-  // Penyesuaian filter cabang
-  if (cabang === "ALL") {
-    // Jika ALL, branchFilter dikosongkan agar menarik data semua cabang
-    branchFilter = "";
-  } else if (cabang === "KDC") {
-    branchFilter =
-      "AND h.pen_cab IN (SELECT gdg_kode FROM tgudang WHERE gdg_dc = 1)";
-  } else {
-    branchFilter = "AND h.pen_cab = ?";
-    params.push(cabang);
+// Filter cabang dipakai bersama oleh browse dan export supaya jumlah barisnya selalu sama.
+const buildBranchFilter = (cabang) => {
+  if (cabang === "ALL") return { branchFilter: "", branchParams: [] };
+  if (cabang === "KDC") {
+    return {
+      branchFilter:
+        "AND h.pen_cab IN (SELECT gdg_kode FROM tgudang WHERE gdg_dc = 1)",
+      branchParams: [],
+    };
   }
+  return { branchFilter: "AND h.pen_cab = ?", branchParams: [cabang] };
+};
+
+const getOffers = async (startDate, endDate, cabang) => {
+  const { branchFilter, branchParams } = buildBranchFilter(cabang);
+  const params = [startDate, endDate, ...branchParams];
 
   const query = `
     SELECT 
@@ -43,6 +44,8 @@ const getOffers = async (startDate, endDate, cabang) => {
         h.pen_ket AS keterangan,
         h.pen_alasan AS alasan,
         h.pen_tgl_close AS tanggalCloseManual,
+        h.pen_kelompok_close AS kelompokClose,
+        h.pen_catatan_close AS catatanClose,
         h.user_create AS created,
         h.user_modified AS userModified,
         h.date_modified AS dateModified,
@@ -257,15 +260,8 @@ const getDataForPrinting = async (nomor) => {
 };
 
 const getExportDetails = async (startDate, endDate, cabang) => {
-  let branchFilter = "";
-  let params = [startDate, endDate];
-
-  if (cabang === "ALL" || cabang === "KDC") {
-    branchFilter = "";
-  } else {
-    branchFilter = "AND h.pen_cab = ?";
-    params.push(cabang);
-  }
+  const { branchFilter, branchParams } = buildBranchFilter(cabang);
+  const params = [startDate, endDate, ...branchParams];
 
   const query = `
         SELECT 
@@ -327,13 +323,65 @@ const getBranchOptions = async (userCabang) => {
   return rows;
 };
 
-const closeOffer = async (nomor, alasan) => {
-  const query = `
-        UPDATE tpenawaran_hdr 
-        SET pen_alasan = ?, pen_tgl_close = NOW()
-        WHERE pen_nomor = ?;
-    `;
-  await pool.query(query, [alasan, nomor]);
+const KELOMPOK_CLOSE = [
+  "HARGA",
+  "KEPASTIAN",
+  "DUPLIKAT",
+  "TRANSAKSI",
+  "KENDALA",
+];
+
+const closeOffer = async (
+  nomor,
+  alasan,
+  kelompok,
+  catatan = "",
+  authNomor = "",
+) => {
+  if (!KELOMPOK_CLOSE.includes(kelompok)) {
+    throw new Error("Kelompok alasan close tidak valid.");
+  }
+  const alasanBersih = String(alasan || "").trim();
+  if (!alasanBersih) throw new Error("Alasan harus diisi.");
+
+  // Otorisasi harus sudah di-ACC, jenisnya CLOSE_PENAWARAN, dan untuk penawaran ini
+  const [auth] = await pool.query(
+    "SELECT o_status, o_jenis, o_transaksi FROM totorisasi WHERE o_nomor = ?",
+    [String(authNomor || "")],
+  );
+  const a = auth[0];
+  if (
+    !a ||
+    a.o_status !== "Y" ||
+    a.o_jenis !== "CLOSE_PENAWARAN" ||
+    a.o_transaksi !== nomor
+  ) {
+    throw new Error(
+      "Otorisasi close penawaran tidak valid atau belum disetujui.",
+    );
+  }
+
+  // Hanya penawaran Open (belum ditutup, belum jadi SO) yang boleh ditutup
+  const [result] = await pool.query(
+    `UPDATE tpenawaran_hdr
+        SET pen_alasan = ?, pen_kelompok_close = ?, pen_catatan_close = ?, pen_tgl_close = NOW()
+      WHERE pen_nomor = ?
+        AND (pen_alasan IS NULL OR pen_alasan = '')
+        AND NOT EXISTS (SELECT 1 FROM tso_hdr so WHERE so.so_pen_nomor = tpenawaran_hdr.pen_nomor)`,
+    [
+      alasanBersih,
+      kelompok,
+      String(catatan || "")
+        .trim()
+        .slice(0, 255),
+      nomor,
+    ],
+  );
+  if (result.affectedRows === 0) {
+    throw new Error(
+      "Penawaran tidak ditemukan, sudah ditutup, atau sudah jadi SO.",
+    );
+  }
   return { success: true, message: `Penawaran ${nomor} berhasil ditutup.` };
 };
 

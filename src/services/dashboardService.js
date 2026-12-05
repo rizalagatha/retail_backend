@@ -1191,6 +1191,15 @@ const getStockAlerts = async (user) => {
   };
 };
 
+// Cabang yang tidak ikut dihitung di dashboard Stok Kosong & Fast Moving
+// KON = Store Online, KF1 = Store Sale, K04 = Reszo
+const STOK_KOSONG_EXCLUDE_CABANG = ["KON", "KF1", "K04"];
+const STOK_KOSONG_EXCLUDE_CABANG_SQL = STOK_KOSONG_EXCLUDE_CABANG.map(
+  (c) => `'${c}'`,
+).join(", ");
+// Kategori barang pesanan (tbarangdc.brg_ktgp) -> KONFIRMASI nilainya
+const KATEGORI_PESANAN = "PESANAN";
+
 const getStokKosongReguler = async (
   user,
   searchTerm = "",
@@ -1237,7 +1246,8 @@ const getStokKosongReguler = async (
     // --- MODE PECAH PER TOKO (ALL) ---
     query = `
       WITH ActiveStores AS (
-          SELECT gdg_kode, gdg_nama FROM tgudang WHERE gdg_dc = 0
+          SELECT gdg_kode, gdg_nama FROM tgudang
+          WHERE gdg_dc = 0 AND gdg_kode NOT IN (${STOK_KOSONG_EXCLUDE_CABANG_SQL})
       ),
       MasterItems AS (
           SELECT 
@@ -1279,7 +1289,8 @@ const getStokKosongReguler = async (
     // --- MODE SINGLE CABANG ---
     query = `
       WITH TargetStore AS (
-          SELECT gdg_kode, gdg_nama FROM tgudang WHERE gdg_kode = ? AND gdg_dc = 0
+          SELECT gdg_kode, gdg_nama FROM tgudang
+          WHERE gdg_kode = ? AND gdg_dc = 0 AND gdg_kode NOT IN (${STOK_KOSONG_EXCLUDE_CABANG_SQL})
       ),
       MasterItems AS (
           SELECT 
@@ -2996,8 +3007,10 @@ const getStokKosongFastMoving = async (user, filters = {}) => {
       AND a.brg_logstok = 'Y'
       AND a.brg_warna NOT LIKE '%STICKER%'
       AND a.brg_warna NOT LIKE '%STIKER%'
-      AND a.brg_kode NOT LIKE 'JASA%'
-      ${branchFilterRecv}
+        AND a.brg_kode NOT LIKE 'JASA%'
+        AND IFNULL(a.brg_ktgp, '') <> '${KATEGORI_PESANAN}'
+        AND b.cab NOT IN (${STOK_KOSONG_EXCLUDE_CABANG_SQL})
+        ${branchFilterRecv}
     ORDER BY b.last_tstbj DESC
     ${paginationSql}
   `;
@@ -3633,6 +3646,15 @@ const getTargetAchievementSummary = async (user, periode = {}) => {
   };
 };
 
+const KELOMPOK_CLOSE_DEF = [
+  { kode: "HARGA", label: "Pertimbangan Harga" },
+  { kode: "KEPASTIAN", label: "Tidak Ada Kepastian" },
+  { kode: "DUPLIKAT", label: "Duplikat / Revisi Penawaran" },
+  { kode: "TRANSAKSI", label: "Sudah Diproses Transaksi" },
+  { kode: "KENDALA", label: "Kendala Pesanan" },
+];
+const KELOMPOK_CLOSE_NONE = { kode: "NONE", label: "Belum dikelompokkan" };
+
 /**
  * PENAWARAN BELUM FOLLOW UP > 3 HARI: penawaran aktif (belum jadi SO,
  * belum di-close/alasan kosong) yang usianya sudah lebih dari 3 hari.
@@ -3653,10 +3675,7 @@ const getPenawaranWorkSummary = async (user, periode = {}) => {
     AND NOT EXISTS (SELECT 1 FROM tso_hdr so WHERE so.so_pen_nomor = h.pen_nomor)
   `;
 
-  // [FIX] Closing = penawaran yang di-tutup MANUAL oleh SC (via otorisasi),
-  // ditandai pen_alasan TERISI — bukan penawaran yang jadi SO. Dua hal ini
-  // beda kejadian sama sekali: jadi SO = konversi berhasil (positif),
-  // closing manual = SC give up follow up (negatif).
+  // Closing = ditutup MANUAL oleh SC (pen_alasan terisi), bukan jadi SO
   const PEN_CLOSING_MANUAL_SQL = `h.pen_alasan <> ""`;
 
   const nominalPenSql = `(
@@ -3680,24 +3699,31 @@ const getPenawaranWorkSummary = async (user, periode = {}) => {
 
   const params = [...periodeParam, ...branchParam];
 
-  const totalBulanQuery = wrap("1=1"); // total SEMUA penawaran dibuat bulan itu
+  const totalBulanQuery = wrap("1=1");
   const belumFollowUpQuery = wrap(
     `${PEN_AKTIF_SQL} AND h.pen_tanggal <= DATE_SUB(NOW(), INTERVAL 3 DAY)`,
   );
-  // [FIX] pakai definisi closing manual, bukan closing = jadi SO
   const closingQuery = wrap(PEN_CLOSING_MANUAL_SQL);
+  const kelompokQuery = `
+    SELECT IFNULL(NULLIF(h.pen_kelompok_close, ''), 'NONE') AS kode, COUNT(*) AS jumlah
+    FROM tpenawaran_hdr h
+    WHERE 1=1
+      ${periodeWhere}
+      AND ${PEN_CLOSING_MANUAL_SQL}
+      ${branchFilter}
+    GROUP BY kode
+  `;
 
-  const [[totalBulanRows], [belumFollowUpRows], [closingRows]] =
+  const [[totalBulanRows], [belumFollowUpRows], [closingRows], [kelompokRows]] =
     await Promise.all([
       pool.query(totalBulanQuery, params),
       pool.query(belumFollowUpQuery, params),
       pool.query(closingQuery, params),
+      pool.query(kelompokQuery, params),
     ]);
 
   const totalBulan = Number(totalBulanRows[0]?.jumlah || 0);
 
-  // [FIX] hapus parameter isReversed — sekarang SEMUA card penawaran pakai
-  // arah normal (makin banyak = makin buruk), tidak ada lagi yang dibalik
   const buildComparedCard = (key, title, icon, row, totalPembanding) => {
     const jumlah = Number(row[0]?.jumlah || 0);
     const total = Number(row[0]?.total || 0);
@@ -3720,6 +3746,26 @@ const getPenawaranWorkSummary = async (user, periode = {}) => {
     };
   };
 
+  // Sebaran alasan close per kelompok (hanya informasi, tanpa status)
+  const totalClosing = Number(closingRows[0]?.jumlah || 0);
+  const jumlahPerKode = new Map(
+    kelompokRows.map((r) => [r.kode, Number(r.jumlah)]),
+  );
+  const kelompok = [...KELOMPOK_CLOSE_DEF, KELOMPOK_CLOSE_NONE]
+    .map((k) => {
+      const jumlah = jumlahPerKode.get(k.kode) || 0;
+      return {
+        kode: k.kode,
+        label: k.label,
+        jumlah,
+        percent:
+          totalClosing > 0
+            ? Math.round((jumlah / totalClosing) * 1000) / 10
+            : 0,
+      };
+    })
+    .filter((k) => k.kode !== KELOMPOK_CLOSE_NONE.kode || k.jumlah > 0);
+
   return [
     buildComparedCard(
       "penawaran_belum_follow_up",
@@ -3731,10 +3777,21 @@ const getPenawaranWorkSummary = async (user, periode = {}) => {
     buildComparedCard(
       "penawaran_closing",
       "Closing Penawaran (Manual)",
-      "mdi-close-circle-outline", // ganti dari mdi-handshake-outline, itu ikon untuk deal berhasil
+      "mdi-close-circle-outline",
       closingRows,
       totalBulan,
     ),
+    {
+      key: "penawaran_close_kelompok",
+      title: "Alasan Close Penawaran",
+      icon: "mdi-format-list-group",
+      current: totalClosing,
+      total: totalBulan,
+      percent: null,
+      status: "netral",
+      type: "penawaran-kelompok",
+      kelompok,
+    },
   ];
 };
 
@@ -3764,11 +3821,26 @@ const getPenawaranDetailList = async (
       + h.pen_bkrm
     )`;
 
-  // [FIX] closing pakai definisi manual (pen_alasan terisi)
-  const whereExtra =
-    key === "penawaran_belum_follow_up"
-      ? `${PEN_AKTIF_SQL} AND h.pen_tanggal <= DATE_SUB(NOW(), INTERVAL 3 DAY)`
-      : `h.pen_alasan <> ""`; // penawaran_closing
+  // Closing: semua, atau satu kelompok (penawaran_close_<KODE>)
+  const kodeKelompok = key.startsWith("penawaran_close_")
+    ? key.slice("penawaran_close_".length)
+    : null;
+  const kelompokValid = [...KELOMPOK_CLOSE_DEF, KELOMPOK_CLOSE_NONE].some(
+    (k) => k.kode === kodeKelompok,
+  );
+
+  let whereExtra;
+  const kelompokParam = [];
+  if (key === "penawaran_belum_follow_up") {
+    whereExtra = `${PEN_AKTIF_SQL} AND h.pen_tanggal <= DATE_SUB(NOW(), INTERVAL 3 DAY)`;
+  } else if (kelompokValid && kodeKelompok === KELOMPOK_CLOSE_NONE.kode) {
+    whereExtra = `h.pen_alasan <> "" AND IFNULL(h.pen_kelompok_close, '') = ''`;
+  } else if (kelompokValid) {
+    whereExtra = `h.pen_alasan <> "" AND h.pen_kelompok_close = ?`;
+    kelompokParam.push(kodeKelompok);
+  } else {
+    whereExtra = `h.pen_alasan <> ""`; // penawaran_closing & penawaran_close_kelompok
+  }
 
   const query = `
     SELECT
@@ -3776,6 +3848,7 @@ const getPenawaranDetailList = async (
       DATE_FORMAT(h.pen_tanggal, '%Y-%m-%d') AS tanggal,
       c.cus_nama AS customer,
       h.pen_alasan AS alasan,
+      h.pen_catatan_close AS catatan,
       ${nominalPenSql} AS nominal
     FROM tpenawaran_hdr h
     LEFT JOIN tcustomer c ON c.cus_kode = h.pen_cus_kode
@@ -3788,19 +3861,24 @@ const getPenawaranDetailList = async (
   const [rows] = await pool.query(query, [
     startDate,
     endDate,
+    ...kelompokParam,
     ...branchParam,
     Number(limit),
     offset,
   ]);
 
-  // Tampilkan alasan closing di label customer, biar user langsung lihat
-  // kenapa penawaran itu ditutup tanpa perlu buka dokumen aslinya
-  return rows.map((r) => ({
-    nomor: r.nomor,
-    tanggal: r.tanggal,
-    customer: r.alasan ? `${r.customer} • ${r.alasan}` : r.customer,
-    nominal: r.nominal,
-  }));
+  // Alasan (dan catatan bila ada) ditampilkan di label customer
+  return rows.map((r) => {
+    const tambahan = [r.alasan, r.catatan ? `(${r.catatan})` : ""]
+      .filter(Boolean)
+      .join(" ");
+    return {
+      nomor: r.nomor,
+      tanggal: r.tanggal,
+      customer: tambahan ? `${r.customer} • ${tambahan}` : r.customer,
+      nominal: r.nominal,
+    };
+  });
 };
 
 /**
@@ -4468,7 +4546,7 @@ const getPetDtfWorkSummary = async (user, periode = {}) => {
   // Satu query: total, jumlah LHK, dan pemakaian per hari
   const [rows] = await pool.query(
     `SELECT DATE_FORMAT(x.hari, '%Y-%m-%d') AS tanggal,
-            SUM(x.panjang) AS meter,
+            SUM(x.panjang) / 100 AS meter,
             COUNT(*) AS jumlah_lhk
      FROM (
        SELECT d.lhk_nomor, DATE(MIN(d.tanggal)) AS hari, MAX(d.panjang) AS panjang
@@ -4519,7 +4597,7 @@ const getPetDtfDetailList = async (
     `SELECT d.lhk_nomor AS nomor,
             DATE_FORMAT(MIN(d.tanggal), '%Y-%m-%d') AS tanggal,
             MAX(IFNULL(g.gdg_nama, d.cab)) AS store,
-            MAX(d.panjang) AS panjang
+            MAX(d.panjang) / 100 AS panjang
      FROM tdtf d
      LEFT JOIN tgudang g ON g.gdg_kode = d.cab
      WHERE ${where}
@@ -4802,6 +4880,14 @@ const CARD_FORMULA = {
     catatan:
       "Bukan penawaran yang berhasil jadi SP, melainkan yang tidak dilanjutkan.",
   },
+  penawaran_close_kelompok: {
+    definisi:
+      "Sebaran penawaran bulan ini yang ditutup manual, dikelompokkan menurut kelompok alasan yang dipilih SC.",
+    rumus: "Jumlah per kelompok ÷ total penawaran ditutup manual × 100%",
+    ambang: "Hanya informasi, tidak ada status.",
+    catatan:
+      "Penawaran yang ditutup sebelum fitur kelompok ada tampil sebagai Belum dikelompokkan.",
+  },
   pengajuan_harga_open: {
     definisi:
       "Pengajuan harga bulan ini yang masih berjalan, dari status Draft sampai Ready di Store.",
@@ -4851,11 +4937,11 @@ const CARD_FORMULA = {
   },
   pet_dtf_panjang: {
     definisi:
-      "Total panjang PET DTF yang terpakai pada LHK jenis order SD di bulan terpilih.",
-    rumus: "Jumlah panjang tiap nomor LHK (jenis order SD)",
+      "Total panjang PET DTF yang terpakai pada LHK jenis order SD di bulan terpilih, dalam meter.",
+    rumus: "Jumlah panjang tiap nomor LHK (jenis order SD) ÷ 100",
     ambang: "Hanya informasi, tidak ada status.",
     catatan:
-      "Panjang diambil sekali per nomor LHK, sama dengan kolom Panjang di Lap. LHK, dan sudah termasuk buangan. Cabang mengikuti cabang pengerja LHK.",
+      "Panjang di LHK dicatat dalam cm, lalu dikonversi ke meter di sini. Diambil sekali per nomor LHK dan sudah termasuk buangan. Cabang mengikuti cabang pengerja LHK.",
   },
   retur_jual: {
     definisi: "Jumlah dokumen retur jual yang dibuat di bulan terpilih.",

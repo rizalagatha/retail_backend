@@ -89,10 +89,28 @@ const exportDetails = async (req, res) => {
   }
 };
 
+const getRekap = async (req, res) => {
+  try {
+    const { startDate, endDate, gudang, periode } = req.query;
+    const result = await service.getRekapPenerimaan({
+      startDate,
+      endDate,
+      gudang,
+      periode,
+    });
+    res.json(result);
+  } catch (error) {
+    res.status(500).json({
+      message: error.message || "Gagal memuat rekap penerimaan STBJ.",
+    });
+  }
+};
+
 module.exports = {
   getList,
   getDetails,
   cancelReceipt,
   cancelRejection,
   exportDetails,
+  getRekap,
 };

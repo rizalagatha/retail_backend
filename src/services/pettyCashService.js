@@ -1,16 +1,28 @@
 const pool = require("../config/database");
 const { format } = require("date-fns");
 
-const getList = async (filters) => {
-  const { startDate, endDate, cabang } = filters;
+// Satu sumber filter untuk getList & getExportDetails.
+// Alias wajib: h = tpettycash_hdr
+const buildPettyCashFilter = ({ startDate, endDate, cabang }, user) => {
+  // Predikat tanggal aman untuk DATE maupun DATETIME
+  const clauses = [
+    "h.pc_tanggal >= ?",
+    "h.pc_tanggal < DATE_ADD(?, INTERVAL 1 DAY)",
+  ];
+  const params = [startDate, endDate];
 
-  let branchFilter = "";
-  let params = [startDate, endDate];
-
-  if (cabang && cabang !== "ALL") {
-    branchFilter = " AND h.pc_cab = ? ";
-    params.push(cabang);
+  // Non-KDC dipaksa ke cabangnya sendiri; KDC boleh pilih cabang atau ALL
+  const cab = user?.cabang === "KDC" ? cabang : user?.cabang;
+  if (cab !== "ALL") {
+    clauses.push("h.pc_cab = ?");
+    params.push(cab ?? ""); // kosong => tidak ada hasil, bukan semua cabang
   }
+
+  return { where: clauses.join(" AND "), params };
+};
+
+const getList = async (filters, user) => {
+  const { where, params } = buildPettyCashFilter(filters, user);
 
   const query = `
         SELECT 
@@ -67,13 +79,67 @@ const getList = async (filters) => {
         LEFT JOIN tpettycash_klaim_hdr k ON k.pck_nomor = h.pck_nomor
         LEFT JOIN finance.tpengajuan_transfer_dtl tf ON tf.ptd_trs = h.pck_nomor
         
-        WHERE h.pc_tanggal BETWEEN ? AND ?
-        ${branchFilter}
+        WHERE ${where}
         GROUP BY IFNULL(h.pck_nomor, h.pc_nomor)
         ORDER BY tanggal DESC, nomor_utama DESC`;
 
   const [rows] = await pool.query(query, params);
   return rows;
+};
+
+// Detail nota untuk export. Dokumen diambil dari getList (urutan & filter
+// identik dengan halaman), lalu semua nota milik dokumen itu diambil sekali jalan.
+const getExportDetails = async (filters, user) => {
+  const headers = await getList(filters, user);
+  if (headers.length === 0) return [];
+
+  const nomorList = headers.map((h) => h.nomor_utama);
+
+  const [lines] = await pool.query(
+    `SELECT
+        IFNULL(h.pck_nomor, h.pc_nomor) AS nomor_utama,
+        h.pc_nomor,
+        d.pcd_tanggal,
+        d.pcd_pcv,
+        d.pcd_kategori,
+        d.pcd_keterangan,
+        d.pcd_no_transaksi,
+        d.pcd_ref_jenis,
+        d.pcd_ref_nomor,
+        d.pcd_nominal,
+        d.pcd_file
+     FROM tpettycash_hdr h
+     INNER JOIN tpettycash_dtl d ON d.pcd_nomor = h.pc_nomor
+     WHERE h.pck_nomor IN (?)
+        OR (h.pck_nomor IS NULL AND h.pc_nomor IN (?))
+     ORDER BY h.pc_nomor ASC, d.pcd_pcv ASC, d.pcd_nourut ASC`,
+    [nomorList, nomorList],
+  );
+
+  const byDoc = new Map();
+  for (const line of lines) {
+    if (!byDoc.has(line.nomor_utama)) byDoc.set(line.nomor_utama, []);
+    byDoc.get(line.nomor_utama).push(line);
+  }
+
+  // Urutan dokumen mengikuti getList
+  const result = [];
+  for (const h of headers) {
+    for (const line of byDoc.get(h.nomor_utama) ?? []) {
+      result.push({
+        nomor_utama: h.nomor_utama,
+        tanggal: h.tanggal,
+        cabang: h.cabang,
+        namaCabang: h.namaCabang,
+        status: h.status,
+        keterangan: h.keterangan,
+        terpakai: h.terpakai,
+        userCreate: h.userCreate,
+        ...line,
+      });
+    }
+  }
+  return result;
 };
 
 const submitData = async (nomor, userKode) => {
@@ -98,22 +164,34 @@ const submitKlaimKolektif = async (payload, user) => {
   // TIDAK PERLU approver & authNomor lagi di sini
   const { nomorList, keterangan } = payload;
 
-  if (!nomorList || nomorList.length === 0) {
+  if (!Array.isArray(nomorList) || nomorList.length === 0) {
     throw new Error("Tidak ada dokumen Petty Cash yang dipilih.");
   }
+  const daftarNomor = [...new Set(nomorList)];
 
   const connection = await pool.getConnection();
   try {
     await connection.beginTransaction();
 
-    const placeholders = nomorList.map(() => "?").join(",");
-    const checkQuery = `SELECT SUM(pc_total_terpakai) as total_klaim FROM tpettycash_hdr WHERE pc_nomor IN (${placeholders}) AND pc_status IN ('DRAFT', 'REJECTED') AND pc_cab = ?`;
-    const [checkRows] = await connection.query(checkQuery, [
-      ...nomorList,
-      user.cabang,
-    ]);
+    const placeholders = daftarNomor.map(() => "?").join(",");
+    const [checkRows] = await connection.query(
+      `SELECT COUNT(*) AS jumlah, SUM(pc_total_terpakai) AS total_klaim
+       FROM tpettycash_hdr
+       WHERE pc_nomor IN (${placeholders})
+         AND pc_status IN ('DRAFT', 'REJECTED')
+         AND pc_cab = ?
+       FOR UPDATE`,
+      [...daftarNomor, user.cabang],
+    );
 
-    if (!checkRows[0].total_klaim) throw new Error("Dokumen tidak valid.");
+    if (
+      Number(checkRows[0].jumlah) !== daftarNomor.length ||
+      !checkRows[0].total_klaim
+    ) {
+      throw new Error(
+        "Ada dokumen yang tidak valid, bukan milik cabang Anda, atau sudah diajukan.",
+      );
+    }
     const totalKlaim = checkRows[0].total_klaim;
 
     const now = new Date();
@@ -140,8 +218,19 @@ const submitKlaimKolektif = async (payload, user) => {
       user.kode,
     ]);
 
-    const updateQuery = `UPDATE tpettycash_hdr SET pc_status = 'SUBMITTED', pck_nomor = ?, user_modified = ?, date_modified = NOW() WHERE pc_nomor IN (${placeholders})`;
-    await connection.query(updateQuery, [pck_nomor, user.kode, ...nomorList]);
+    const [resUpd] = await connection.query(
+      `UPDATE tpettycash_hdr
+       SET pc_status = 'SUBMITTED', pck_nomor = ?, user_modified = ?, date_modified = NOW()
+       WHERE pc_nomor IN (${placeholders})
+         AND pc_cab = ?
+         AND pc_status IN ('DRAFT', 'REJECTED')`,
+      [pck_nomor, user.kode, ...daftarNomor, user.cabang],
+    );
+    if (resUpd.affectedRows !== daftarNomor.length) {
+      throw new Error(
+        "Status dokumen berubah saat diproses. Muat ulang lalu coba lagi.",
+      );
+    }
 
     await connection.commit();
     return { message: `Berhasil mengajukan klaim.`, pck_nomor };
@@ -286,6 +375,9 @@ const getDetailKlaimFinance = async (pck_nomor) => {
         d.pcd_pcv,
         d.pcd_kategori,
         d.pcd_keterangan,
+        d.pcd_no_transaksi,
+        d.pcd_ref_jenis,
+        d.pcd_ref_nomor,
         d.pcd_nominal,
         d.pcd_file
     FROM tpettycash_hdr h
@@ -310,7 +402,7 @@ const getKlaimKolektifDetail = async (pck_nomor) => {
   }
 
   const queryDetail =
-    "SELECT h.pc_nomor, d.pcd_tanggal, d.pcd_pcv, d.pcd_kategori, d.pcd_keterangan, d.pcd_no_transaksi, d.pcd_nominal, d.pcd_file FROM tpettycash_hdr h INNER JOIN tpettycash_dtl d ON d.pcd_nomor = h.pc_nomor WHERE h.pck_nomor = ? ORDER BY h.pc_nomor ASC, d.pcd_pcv ASC, d.pcd_nourut ASC";
+    "SELECT h.pc_nomor, d.pcd_tanggal, d.pcd_pcv, d.pcd_kategori, d.pcd_keterangan, d.pcd_no_transaksi, d.pcd_ref_jenis, d.pcd_ref_nomor, d.pcd_nominal, d.pcd_file FROM tpettycash_hdr h INNER JOIN tpettycash_dtl d ON d.pcd_nomor = h.pc_nomor WHERE h.pck_nomor = ? ORDER BY h.pc_nomor ASC, d.pcd_pcv ASC, d.pcd_nourut ASC";
 
   const [detailRows] = await pool.query(queryDetail, [safeNomor]);
 
@@ -727,6 +819,7 @@ const closeData = async (nomor_utama, user) => {
 
 module.exports = {
   getList,
+  getExportDetails,
   submitData, // Jangan lupa di-export
   submitKlaimKolektif,
   getDraftsForKlaim,

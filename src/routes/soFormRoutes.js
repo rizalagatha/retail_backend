@@ -56,6 +56,12 @@ router.get(
   checkPermission(MENU_ID, "view"),
   soFormController.getFreeItemQuota,
 );
+router.get(
+  "/lookup/open-docs/:kode",
+  verifyToken,
+  checkPermission(MENU_ID, "insert"),
+  soFormController.getOpenDocs,
+);
 router.post(
   "/hitung-harga",
   verifyToken,

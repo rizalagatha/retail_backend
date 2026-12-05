@@ -1809,6 +1809,37 @@ const saveData = async (payload, user) => {
       );
     }
 
+    // Lock customer dengan invoice belum lunas > 90 hari (khusus KPR)
+    if (
+      user.cabang === OVERDUE_LOCK_CABANG &&
+      !isMarketplace &&
+      !isPotongGaji
+    ) {
+      const odCustomerKode =
+        typeof header.customer === "object"
+          ? header.customer?.kode
+          : header.customer;
+      const odInvoices = await getOverdueInvoices(
+        odCustomerKode,
+        header.nomor,
+        connection,
+      );
+      if (odInvoices.length > 0) {
+        const odApprover = await verifyOverdueAuth(
+          pins?.authOverdue,
+          odCustomerKode,
+          user,
+          connection,
+        );
+        if (!odApprover) {
+          const oldest = odInvoices[0];
+          throw new Error(
+            `Customer memiliki ${odInvoices.length} invoice belum lunas lebih dari ${OVERDUE_LOCK_DAYS} hari (tertua ${oldest.nomor}, umur ${oldest.umur} hari). Invoice hanya bisa disimpan dengan otorisasi Manager.`,
+          );
+        }
+      }
+    }
+
     if (isPotongGaji) {
       // [REVISI FIX] LOGIKA KHUSUS KARYAWAN POTONG GAJI
 
@@ -5479,6 +5510,74 @@ const getSjDetails = async (nomor, user, currentInvNomor = "") => {
     connection.release();
   }
 };
+const OVERDUE_LOCK_DAYS = 90;
+const OVERDUE_LOCK_CABANG = "KPR";
+
+const getOverdueInvoices = async (
+  customerKode,
+  excludeNomor = "",
+  executor = pool,
+) => {
+  if (!customerKode) return [];
+  const [rows] = await executor.query(
+    `SELECT h.ph_nomor AS nomor,
+            h.ph_tanggal AS tanggal,
+            DATEDIFF(CURDATE(), h.ph_tanggal) AS umur,
+            h.ph_nominal AS nominal,
+            h.ph_nominal - IFNULL(d.total_bayar, 0) AS sisa
+     FROM tpiutang_hdr h
+     LEFT JOIN (
+       SELECT pd_ph_nomor, SUM(pd_kredit) AS total_bayar
+       FROM tpiutang_dtl
+       GROUP BY pd_ph_nomor
+     ) d ON d.pd_ph_nomor = h.ph_nomor
+     WHERE h.ph_cus_kode = ?
+       AND h.ph_nomor <> ?
+       AND h.ph_tanggal < DATE_SUB(CURDATE(), INTERVAL ? DAY)
+       AND h.ph_nominal - IFNULL(d.total_bayar, 0) > 0
+     ORDER BY h.ph_tanggal ASC, h.ph_nomor ASC`,
+    [customerKode, excludeNomor || "", OVERDUE_LOCK_DAYS],
+  );
+  return rows.map((r) => ({
+    nomor: r.nomor,
+    tanggal: r.tanggal,
+    umur: Number(r.umur),
+    nominal: Number(r.nominal),
+    sisa: Number(r.sisa),
+  }));
+};
+
+const OVERDUE_AUTH_JENIS = "OVERDUE_90";
+const overdueTransaksi = (customerKode) => `OVERDUE ${customerKode}`;
+
+const verifyOverdueAuth = async (
+  authNomor,
+  customerKode,
+  user,
+  executor = pool,
+) => {
+  if (!authNomor || !customerKode) return null;
+  const [rows] = await executor.query(
+    `SELECT o_approver
+     FROM totorisasi
+     WHERE o_nomor = ?
+       AND o_jenis = ?
+       AND o_status = 'Y'
+       AND o_cab = ?
+       AND o_requester = ?
+       AND o_transaksi = ?
+       AND DATE(o_approved_at) = CURDATE()`,
+    [
+      String(authNomor),
+      OVERDUE_AUTH_JENIS,
+      user.cabang,
+      user.kode,
+      overdueTransaksi(customerKode),
+    ],
+  );
+  return rows.length > 0 ? rows[0].o_approver : null;
+};
+
 /**
  * Menghitung total sisa piutang berjalan milik customer
  */
@@ -5617,6 +5716,9 @@ module.exports = {
   updateHeaderOnly,
   searchSj,
   getSjDetails,
+  getOverdueInvoices,
+  OVERDUE_LOCK_CABANG,
+  OVERDUE_LOCK_DAYS,
   getCustomerDebt,
   getPackagingOptions,
   checkFreeItemQuota,

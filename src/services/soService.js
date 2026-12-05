@@ -670,17 +670,12 @@ const getExportDetails = async (filters) => {
   const { startDate, endDate, cabang, status, search } = filters;
   const params = [startDate, endDate];
 
-  // 1. Filter Cabang
+  // 1. Filter Cabang (samakan persis dengan getList)
   let branchFilter = "";
-  // [FIX] Jika KDC dan pilih ALL, jangan pakai filter apapun (Tampilkan semua)
   if (cabang === "KDC") {
-    // Jika KDC default (bukan ALL), biasanya ada logic khusus?
-    // Tapi kalau di InvoiceView logicnya "ALL" = No Filter.
-    // Kita asumsikan default view KDC adalah list cabang tertentu, tapi kalau ALL ya semua.
     branchFilter =
       "AND h.so_cab IN (SELECT gdg_kode FROM tgudang WHERE gdg_dc = 1)";
   } else if (cabang && cabang !== "ALL") {
-    // Jika user cabang biasa ATAU KDC memilih cabang spesifik
     branchFilter = "AND h.so_cab = ?";
     params.push(cabang);
   }
@@ -769,7 +764,7 @@ const getExportDetails = async (filters) => {
       LEFT JOIN tcustomer c ON c.cus_kode = h.so_cus_kode
       LEFT JOIN tbarangdc a ON a.brg_kode = d.sod_kode
       LEFT JOIN tsodtf_hdr f ON f.sd_nomor = d.sod_sd_nomor
-      WHERE DATE(h.so_tanggal) BETWEEN ? AND ? 
+      WHERE h.so_tanggal BETWEEN ? AND ?
       ${branchFilter}
       ${searchFilter}
       ${statusClause}

@@ -1,29 +1,36 @@
 const pool = require("../config/database");
 
-// Di file: src/services/mintaBarangService.js
-
-const getList = async (filters) => {
-  const { startDate, endDate, cabang, jenisPermintaan, statusClosing } =
-    filters;
-
-  let params = [startDate, endDate];
-  let branchFilter = "",
-    jenisFilter = "",
-    statusFilter = "";
+// Satu sumber filter untuk getList & getExportDetails supaya export selalu
+// sama dengan data di halaman.
+const buildMintaFilter = ({
+  startDate,
+  endDate,
+  cabang,
+  jenisPermintaan,
+  statusClosing,
+}) => {
+  // Aman untuk DATE maupun DATETIME, dan tetap bisa memakai index
+  const params = [startDate, endDate];
+  let where =
+    "WHERE h.mt_tanggal >= ? AND h.mt_tanggal < DATE_ADD(?, INTERVAL 1 DAY)";
 
   if (cabang !== "ALL") {
-    branchFilter = "AND h.mt_cab = ?";
-    params.push(cabang);
+    where += " AND h.mt_cab = ?";
+    params.push(cabang ?? ""); // kosong => tidak ada hasil, bukan semua cabang
   }
-  if (jenisPermintaan === "manual") jenisFilter = 'AND h.mt_otomatis = "N"';
-  else if (jenisPermintaan === "otomatis")
-    jenisFilter = 'AND h.mt_otomatis = "Y"';
+  if (jenisPermintaan === "manual") where += ' AND h.mt_otomatis = "N"';
+  else if (jenisPermintaan === "otomatis") where += ' AND h.mt_otomatis = "Y"';
 
-  if (statusClosing === "N") {
-    statusFilter = "AND h.mt_closing = 'N'";
-  } else if (statusClosing === "Y") {
-    statusFilter = "AND h.mt_closing = 'Y'";
+  if (statusClosing === "N" || statusClosing === "Y") {
+    where += " AND h.mt_closing = ?";
+    params.push(statusClosing);
   }
+
+  return { where, params };
+};
+
+const getList = async (filters) => {
+  const { where, params } = buildMintaFilter(filters);
 
   const query = `
     SELECT 
@@ -91,6 +98,23 @@ const getList = async (filters) => {
                 WHERE h2.mt_nomor = h.mt_nomor LIMIT 1
             )
         ), 0) AS TotalKirimSJ,
+
+        -- QTY MINTA & QTY TERIMA (per header)
+        IFNULL((SELECT SUM(mtd_jumlah) FROM tmintabarang_dtl WHERE mtd_nomor = h.mt_nomor), 0) AS QtyMinta,
+        IFNULL((
+            SELECT SUM(td.tjd_jumlah)
+            FROM ttrm_sj_dtl td
+            WHERE td.tjd_nomor = (
+                SELECT sj_t.sj_noterima FROM tdc_sj_hdr sj_t
+                WHERE sj_t.sj_nomor = (
+                    SELECT COALESCE(NULLIF(pl2.pl_sj_nomor, ''), sj3.sj_nomor)
+                    FROM tmintabarang_hdr h2
+                    LEFT JOIN tpacking_list_hdr pl2 ON pl2.pl_mt_nomor = h2.mt_nomor
+                    LEFT JOIN tdc_sj_hdr sj3 ON sj3.sj_mt_nomor = h2.mt_nomor
+                    WHERE h2.mt_nomor = h.mt_nomor LIMIT 1
+                ) LIMIT 1
+            )
+        ), 0) AS QtyTerima,
         
         h.mt_cus AS KdCus,
         c.cus_nama AS Customer,
@@ -100,10 +124,7 @@ const getList = async (filters) => {
         h.mt_closing AS Closing
     FROM tmintabarang_hdr h
     LEFT JOIN tcustomer c ON c.cus_kode = h.mt_cus
-    WHERE h.mt_tanggal BETWEEN ? AND ?
-    ${branchFilter}
-    ${jenisFilter}
-    ${statusFilter}
+    ${where}
     ORDER BY h.mt_nomor DESC
   `;
   const [rows] = await pool.query(query, params);
@@ -229,74 +250,21 @@ const remove = async (nomor, user) => {
 };
 
 const getExportDetails = async (filters) => {
-  const { startDate, endDate, cabang } = filters;
-  let params = [startDate, endDate];
+  const { where, params } = buildMintaFilter(filters);
 
-  let branchFilter = "";
-  if (cabang && cabang !== "ALL") {
-    branchFilter = "AND h.mt_cab = ?";
-    params.push(cabang);
-  }
+  // Header: sekali per dokumen, persis sama dengan yang tampil di halaman
+  const headers = await getList(filters);
+  if (headers.length === 0) return [];
+  const headerMap = new Map(headers.map((h) => [h.Nomor, h]));
 
+  // Baris barang saja, tanpa subquery header
   const query = `
     SELECT 
-        h.mt_nomor AS Nomor,
-        h.mt_tanggal AS Tanggal,
-        h.mt_so AS NoSO,
-
-        -- PACKING LIST
-        IFNULL((SELECT pl.pl_nomor FROM tpacking_list_hdr pl WHERE pl.pl_mt_nomor = h.mt_nomor LIMIT 1), "") AS NoPL,
-        IFNULL((SELECT pl.pl_tanggal FROM tpacking_list_hdr pl WHERE pl.pl_mt_nomor = h.mt_nomor LIMIT 1), NULL) AS TglPL,
-        
-        -- SURAT JALAN
-        IFNULL(
-            (SELECT pl.pl_sj_nomor FROM tpacking_list_hdr pl WHERE pl.pl_mt_nomor = h.mt_nomor AND pl.pl_sj_nomor <> '' LIMIT 1),
-            IFNULL((SELECT j.sj_nomor FROM tdc_sj_hdr j WHERE j.sj_mt_nomor = h.mt_nomor LIMIT 1), "")
-        ) AS NoSJ,
-        IFNULL(
-            (SELECT sj_tgl.sj_tanggal FROM tdc_sj_hdr sj_tgl WHERE sj_tgl.sj_nomor = (
-                SELECT COALESCE(NULLIF(pl2.pl_sj_nomor, ''), sj3.sj_nomor)
-                FROM tmintabarang_hdr h2
-                LEFT JOIN tpacking_list_hdr pl2 ON pl2.pl_mt_nomor = h2.mt_nomor
-                LEFT JOIN tdc_sj_hdr sj3 ON sj3.sj_mt_nomor = h2.mt_nomor
-                WHERE h2.mt_nomor = h.mt_nomor LIMIT 1
-            ) LIMIT 1), 
-        NULL) AS TglSJ,
-        
-        -- TERIMA SJ
-        IFNULL(
-            (SELECT sj_terima.sj_noterima FROM tdc_sj_hdr sj_terima
-             WHERE sj_terima.sj_nomor = (
-                SELECT COALESCE(NULLIF(pl2.pl_sj_nomor, ''), sj3.sj_nomor)
-                FROM tmintabarang_hdr h2
-                LEFT JOIN tpacking_list_hdr pl2 ON pl2.pl_mt_nomor = h2.mt_nomor
-                LEFT JOIN tdc_sj_hdr sj3 ON sj3.sj_mt_nomor = h2.mt_nomor
-                WHERE h2.mt_nomor = h.mt_nomor LIMIT 1
-             ) LIMIT 1), 
-        "") AS TerimaSJ,
-
-        -- TGL TERIMA SJ
-        IFNULL(
-            (SELECT trm.tj_tanggal FROM ttrm_sj_hdr trm 
-             WHERE trm.tj_nomor = (
-                SELECT sj_terima2.sj_noterima FROM tdc_sj_hdr sj_terima2
-                WHERE sj_terima2.sj_nomor = (
-                    SELECT COALESCE(NULLIF(pl2.pl_sj_nomor, ''), sj3.sj_nomor)
-                    FROM tmintabarang_hdr h2
-                    LEFT JOIN tpacking_list_hdr pl2 ON pl2.pl_mt_nomor = h2.mt_nomor
-                    LEFT JOIN tdc_sj_hdr sj3 ON sj3.sj_mt_nomor = h2.mt_nomor
-                    WHERE h2.mt_nomor = h.mt_nomor LIMIT 1
-                ) LIMIT 1
-             ) LIMIT 1), 
-        NULL) AS TglTerima,
-
-        c.cus_nama AS Customer,
+        d.mtd_nomor AS Nomor,
         d.mtd_kode AS KodeBarang,
         IFNULL(TRIM(CONCAT(a.brg_jeniskaos, " ", a.brg_tipe, " ", a.brg_lengan, " ", a.brg_jeniskain, " ", a.brg_warna)), d.mtd_kode) AS NamaBarang,
         d.mtd_ukuran AS Ukuran,
         d.mtd_jumlah AS JumlahMinta,
-        
-        -- Qty SJ Per Item
         IFNULL((
             SELECT SUM(i.sjd_jumlah) 
             FROM tdc_sj_dtl i
@@ -311,16 +279,34 @@ const getExportDetails = async (filters) => {
               )
         ), 0) AS JumlahSJ
     FROM tmintabarang_hdr h
-    JOIN tmintabarang_dtl d ON h.mt_nomor = d.mtd_nomor
-    LEFT JOIN tcustomer c ON c.cus_kode = h.mt_cus
+    JOIN tmintabarang_dtl d ON d.mtd_nomor = h.mt_nomor
     LEFT JOIN tbarangdc a ON a.brg_kode = d.mtd_kode
-    WHERE DATE(h.mt_tanggal) BETWEEN ? AND ? 
-    ${branchFilter}
-    ORDER BY h.mt_nomor, d.mtd_kode;
+    ${where}
+    ORDER BY h.mt_nomor, d.mtd_kode
   `;
 
-  const [rows] = await pool.query(query, params);
-  return rows;
+  const [lines] = await pool.query(query, params);
+
+  return lines.map((l) => {
+    const h = headerMap.get(l.Nomor) || {};
+    return {
+      Nomor: l.Nomor,
+      Tanggal: h.Tanggal,
+      NoSO: h.NoSO,
+      NoPL: h.NoPL,
+      TglPL: h.TglPL,
+      NoSJ: h.NoSJ,
+      TglSJ: h.TglSJ,
+      TerimaSJ: h.TerimaSJ,
+      TglTerima: h.TglTerima,
+      Customer: h.Customer,
+      KodeBarang: l.KodeBarang,
+      NamaBarang: l.NamaBarang,
+      Ukuran: l.Ukuran,
+      JumlahMinta: l.JumlahMinta,
+      JumlahSJ: l.JumlahSJ,
+    };
+  });
 };
 
 // A. Cek apakah ada alokasi tertunda untuk cabang ini

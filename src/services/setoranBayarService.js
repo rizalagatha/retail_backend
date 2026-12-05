@@ -17,10 +17,31 @@ const getCabangList = async (user) => {
   return rows;
 };
 
-const getList = async (filters) => {
-  const { startDate, endDate, cabang, search = "" } = filters;
+// Satu sumber filter untuk getList & getExportDetails.
+// Alias wajib: h = tsetor_hdr, c = tcustomer
+const buildSetoranFilter = ({ startDate, endDate, cabang, search }, user) => {
+  // Non-KDC dipaksa ke cabangnya sendiri; KDC boleh memilih cabang
+  const cab = user?.cabang === "KDC" ? cabang : user?.cabang;
+  const term = `%${search ?? ""}%`;
 
-  const searchTerm = `%${search}%`;
+  return {
+    // Predikat tanggal aman untuk DATE maupun DATETIME
+    where: `h.sh_cab = ?
+      AND h.sh_tanggal >= ?
+      AND h.sh_tanggal < DATE_ADD(?, INTERVAL 1 DAY)
+      AND (
+            h.sh_nomor LIKE ?
+        OR  c.cus_nama LIKE ?
+        OR  c.cus_kode LIKE ?
+        OR  h.sh_so_nomor LIKE ?
+        OR  h.sh_ket LIKE ?
+      )`,
+    params: [cab ?? "", startDate, endDate, term, term, term, term, term], // cab kosong => tidak ada hasil
+  };
+};
+
+const getList = async (filters, user) => {
+  const { where, params } = buildSetoranFilter(filters, user);
 
   const query = `
     SELECT 
@@ -63,35 +84,17 @@ const getList = async (filters) => {
     LEFT JOIN tcustomer c ON c.cus_kode = h.sh_cus_kode
     LEFT JOIN finance.trekening r ON r.rek_kode = h.sh_akun
     LEFT JOIN finance.tjurnal j ON j.jur_nomor = h.sh_nomor
-    WHERE h.sh_cab = ? 
-      AND h.sh_tanggal BETWEEN ? AND ?
-      AND (
-            h.sh_nomor LIKE ?
-        OR  c.cus_nama LIKE ?
-        OR  c.cus_kode LIKE ?
-        OR  h.sh_so_nomor LIKE ?
-        OR  h.sh_ket LIKE ?
-      )
+    WHERE ${where}
     GROUP BY h.sh_nomor
     ORDER BY h.sh_tanggal DESC, h.sh_nomor DESC;
   `;
-
-  const params = [
-    cabang,
-    startDate,
-    endDate,
-    searchTerm,
-    searchTerm,
-    searchTerm,
-    searchTerm,
-    searchTerm,
-  ];
 
   const [rows] = await pool.query(query, params);
   return rows;
 };
 
-const getDetails = async (nomor) => {
+const getDetails = async (nomor, user) => {
+  const cab = user?.cabang ?? "";
   const query = `
     SELECT 
       d.sd_tanggal AS TglBayar,
@@ -107,9 +110,10 @@ const getDetails = async (nomor) => {
     LEFT JOIN tpiutang_dtl pd ON pd.pd_sd_angsur = d.sd_angsur AND d.sd_angsur <> ""
     LEFT JOIN tpiutang_hdr ph ON ph.ph_nomor = pd.pd_ph_nomor
     WHERE d.sd_sh_nomor = ?
+      AND (? = 'KDC' OR h.sh_cab = ?)
     ORDER BY d.sd_nourut, d.sd_angsur;
   `;
-  const [rows] = await pool.query(query, [nomor]);
+  const [rows] = await pool.query(query, [nomor, cab, cab]);
   return rows;
 };
 
@@ -159,34 +163,44 @@ const remove = async (nomor, user) => {
   }
 };
 
-const getExportDetails = async (filters) => {
-  const { startDate, endDate, cabang } = filters;
+// Detail untuk export: dokumen dari getList (filter, urutan, dan kolom identik
+// dengan halaman), lalu baris pembayaran diambil dengan satu query ringan.
+const getExportDetails = async (filters, user) => {
+  const headers = await getList(filters, user);
+  if (headers.length === 0) return [];
 
-  const query = `
-    SELECT 
-      h.sh_nomor AS 'Nomor Setoran',
-      h.sh_tanggal AS 'Tanggal Setoran',
-      c.cus_nama AS 'Customer',
-      d.sd_tanggal AS 'Tgl Bayar',
-      d.sd_inv AS 'Invoice',
-      ph.ph_tanggal AS 'Tgl Invoice',
-      d.sd_bayar AS 'Bayar',
-      d.sd_ket AS 'Keterangan'
-    FROM tsetor_hdr h
-    JOIN tsetor_dtl d ON h.sh_nomor = d.sd_sh_nomor
-    LEFT JOIN tcustomer c ON c.cus_kode = h.sh_cus_kode
-    LEFT JOIN tpiutang_dtl pd ON pd.pd_sd_angsur = d.sd_angsur AND d.sd_angsur <> ""
-    LEFT JOIN tpiutang_hdr ph ON ph.ph_nomor = pd.pd_ph_nomor
-    WHERE 
-      h.sh_cab = ?
-      -- [FIX] Gunakan DATE() agar jam diabaikan
-      AND DATE(h.sh_tanggal) BETWEEN ? AND ?
-    ORDER BY h.sh_nomor, d.sd_nourut;
-  `;
+  const [lines] = await pool.query(
+    `SELECT
+        d.sd_sh_nomor AS Nomor,
+        d.sd_tanggal AS TglBayar,
+        d.sd_inv AS Invoice,
+        ph.ph_tanggal AS TglInvoice,
+        DATE_FORMAT(DATE_ADD(ph.ph_tanggal, INTERVAL ph.ph_top DAY), "%d/%m/%Y") AS JatuhTempo,
+        ph.ph_nominal AS NominalInvoice,
+        d.sd_bayar AS Bayar,
+        d.sd_ket AS KeteranganDetail
+     FROM tsetor_dtl d
+     LEFT JOIN tpiutang_dtl pd ON pd.pd_sd_angsur = d.sd_angsur AND d.sd_angsur <> ""
+     LEFT JOIN tpiutang_hdr ph ON ph.ph_nomor = pd.pd_ph_nomor
+     WHERE d.sd_sh_nomor IN (?)
+     ORDER BY d.sd_sh_nomor, d.sd_nourut, d.sd_angsur`,
+    [headers.map((h) => h.Nomor)],
+  );
 
-  const params = [cabang, startDate, endDate];
-  const [rows] = await pool.query(query, params);
-  return rows;
+  const byDoc = new Map();
+  for (const line of lines) {
+    if (!byDoc.has(line.Nomor)) byDoc.set(line.Nomor, []);
+    byDoc.get(line.Nomor).push(line);
+  }
+
+  // Urutan dokumen mengikuti getList; dokumen tanpa baris pembayaran tidak ikut (sama seperti sebelumnya)
+  const result = [];
+  for (const h of headers) {
+    for (const line of byDoc.get(h.Nomor) ?? []) {
+      result.push({ ...h, ...line });
+    }
+  }
+  return result;
 };
 
 module.exports = {

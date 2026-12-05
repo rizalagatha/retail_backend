@@ -1,5 +1,55 @@
 const pool = require("../config/database");
 
+// Hanya KDC yang boleh melihat semua store tujuan (sama dengan getCabangList)
+const isPrivileged = (user) => user?.cabang === "KDC";
+
+// Nama barang: tbarangdc, fallback ke nama di master garmen.
+// Dipakai getDetails & exportDetails supaya export sama dengan baris expand di halaman.
+const NAMA_BARANG_SQL = `COALESCE(
+        NULLIF(TRIM(CONCAT(
+          IFNULL(a.brg_jeniskaos,''), ' ',
+          IFNULL(a.brg_tipe,''), ' ',
+          IFNULL(a.brg_lengan,''), ' ',
+          IFNULL(a.brg_jeniskain,''), ' ',
+          IFNULL(a.brg_warna,'')
+        )), ''),
+        b.brg_nama
+      )`;
+
+// Satu sumber filter untuk getList & exportDetails.
+// Alias wajib: h = tdc_sj_hdr, d = tdc_sj_dtl
+const buildSuratJalanFilter = (
+  { startDate, endDate, kodeBarang, cabang },
+  user,
+) => {
+  // Predikat tanggal aman untuk DATE maupun DATETIME
+  const conditions = [
+    '(h.sj_peminta = "" OR h.sj_peminta IS NULL)',
+    "h.sj_tanggal >= ?",
+    "h.sj_tanggal < DATE_ADD(?, INTERVAL 1 DAY)",
+  ];
+  const params = [startDate, endDate];
+
+  if (isPrivileged(user)) {
+    // KDC: kosong / ALL = semua store
+    if (cabang && cabang !== "ALL") {
+      conditions.push("h.sj_kecab = ?");
+      params.push(cabang);
+    }
+  } else {
+    // Selain KDC dipaksa ke cabangnya sendiri; kosong => tidak ada hasil
+    conditions.push("h.sj_kecab = ?");
+    params.push(user?.cabang ?? "");
+  }
+
+  if (kodeBarang) {
+    conditions.push("d.sjd_kode = ?");
+    params.push(kodeBarang);
+  }
+
+  return { where: conditions.join("\n          AND "), params };
+};
+
 /**
  * Mengambil daftar header Surat Jalan berdasarkan filter.
  * @param {object} filters - Objek berisi startDate, endDate, kodeBarang.
@@ -74,31 +124,33 @@ const getList = async (filters) => {
 /**
  * Mengambil detail item dari sebuah Surat Jalan.
  * @param {string} nomor - Nomor Surat Jalan.
+ * @param {object} user - req.user (cabang menentukan akses).
  * @returns {Promise<Array>}
  */
-const getDetails = async (nomor) => {
+const getDetails = async (nomor, user) => {
+  const conditions = ["d.sjd_nomor = ?"];
+  const params = [nomor];
+
+  // Selain KDC hanya boleh melihat SJ yang tujuannya cabangnya sendiri
+  if (!isPrivileged(user)) {
+    conditions.push("h.sj_kecab = ?");
+    params.push(user?.cabang ?? "");
+  }
+
   const query = `
     SELECT 
       d.sjd_kode AS Kode,
-      COALESCE(
-        NULLIF(TRIM(CONCAT(
-          IFNULL(a.brg_jeniskaos,''), ' ',
-          IFNULL(a.brg_tipe,''), ' ',
-          IFNULL(a.brg_lengan,''), ' ',
-          IFNULL(a.brg_jeniskain,''), ' ',
-          IFNULL(a.brg_warna,'')
-        )), ''),
-        b.brg_nama
-      ) AS Nama,
+      ${NAMA_BARANG_SQL} AS Nama,
       d.sjd_ukuran AS Ukuran,
       d.sjd_jumlah AS Jumlah
     FROM tdc_sj_dtl d
+    JOIN tdc_sj_hdr h ON h.sj_nomor = d.sjd_nomor
     LEFT JOIN tbarangdc a ON a.brg_kode = d.sjd_kode
     LEFT JOIN kencanaprint.tgarmen_brg b ON b.brg_kode = d.sjd_kode
-    WHERE d.sjd_nomor = ?
-    ORDER BY d.sjd_kode
+    WHERE ${conditions.join(" AND ")}
+    ORDER BY d.sjd_kode, d.sjd_ukuran
   `;
-  const [rows] = await pool.query(query, [nomor]);
+  const [rows] = await pool.query(query, params);
   return rows;
 };
 
@@ -304,64 +356,46 @@ const getCabangList = async (user) => {
 };
 
 /**
- * Mengambil data detail lengkap (Header + Detail) untuk export Excel.
- * Filter sama persis dengan getList (Tanggal, Cabang, Kode Barang).
+ * Export data detail untuk Excel: dokumen dari getList (filter, urutan, dan
+ * kolom identik dengan halaman), lalu baris barang dengan satu query ringan.
  */
-const exportDetails = async (filters) => {
-  const { startDate, endDate, kodeBarang, cabang } = filters;
+const exportDetails = async (filters, user) => {
+  const headers = await getList(filters, user);
+  if (headers.length === 0) return [];
 
-  // [FIX] Gunakan parameter langsung, biarkan MySQL menangani tanggalnya
-  let params = [startDate, endDate];
+  // Bila filter barang aktif, hanya baris barang itu yang diexport
+  const kode = filters.kodeBarang || null;
 
-  let branchFilter = "";
-  let itemFilter = "";
+  const [lines] = await pool.query(
+    `SELECT
+        d.sjd_nomor AS Nomor,
+        d.sjd_kode AS Kode,
+        ${NAMA_BARANG_SQL} AS NamaBarang,
+        d.sjd_ukuran AS Ukuran,
+        d.sjd_jumlah AS Jumlah
+     FROM tdc_sj_dtl d
+     LEFT JOIN tbarangdc a ON a.brg_kode = d.sjd_kode
+     LEFT JOIN kencanaprint.tgarmen_brg b ON b.brg_kode = d.sjd_kode
+     WHERE d.sjd_nomor IN (?)
+       AND (? IS NULL OR d.sjd_kode = ?)
+     ORDER BY d.sjd_nomor, d.sjd_kode, d.sjd_ukuran`,
+    [headers.map((h) => h.Nomor), kode, kode],
+  );
 
-  // Logic Filter Cabang
-  if (cabang && cabang !== "ALL" && cabang !== "") {
-    branchFilter = "AND h.sj_kecab = ?";
-    params.push(cabang);
+  const byDoc = new Map();
+  for (const line of lines) {
+    if (!byDoc.has(line.Nomor)) byDoc.set(line.Nomor, []);
+    byDoc.get(line.Nomor).push(line);
   }
 
-  // Logic Filter Barang
-  if (kodeBarang) {
-    itemFilter = "AND d.sjd_kode = ?";
-    params.push(kodeBarang);
+  // Urutan dokumen mengikuti getList
+  const result = [];
+  for (const h of headers) {
+    for (const line of byDoc.get(h.Nomor) ?? []) {
+      result.push({ ...h, ...line });
+    }
   }
-
-  const query = `
-    SELECT 
-      h.sj_nomor AS 'Nomor SJ',
-      h.sj_tanggal AS 'Tanggal',
-      h.sj_kecab AS 'Kode Store',
-      g.gdg_nama AS 'Nama Store',
-      h.sj_mt_nomor AS 'No Minta Barang',
-      h.sj_ket AS 'Keterangan',
-      h.sj_noterima AS 'No Terima',
-      t.tj_tanggal AS 'Tgl Terima',
-      
-      d.sjd_kode AS 'Kode Barang',
-      TRIM(CONCAT(a.brg_jeniskaos, " ", a.brg_tipe, " ", a.brg_lengan, " ", a.brg_jeniskain, " ", a.brg_warna)) AS 'Nama Barang',
-      d.sjd_ukuran AS 'Ukuran',
-      d.sjd_jumlah AS 'Jumlah'
-
-    FROM tdc_sj_hdr h
-    INNER JOIN tdc_sj_dtl d ON d.sjd_nomor = h.sj_nomor
-    LEFT JOIN tgudang g ON g.gdg_kode = h.sj_kecab
-    LEFT JOIN tbarangdc a ON a.brg_kode = d.sjd_kode
-    LEFT JOIN ttrm_sj_hdr t ON t.tj_nomor = h.sj_noterima
-    
-    WHERE 
-      (h.sj_peminta = "" OR h.sj_peminta IS NULL)
-      -- [FIX] Gunakan DATE() agar aman
-      AND DATE(h.sj_tanggal) BETWEEN ? AND ?
-      ${branchFilter}
-      ${itemFilter}
-      
-    ORDER BY h.sj_tanggal DESC, h.sj_nomor DESC, d.sjd_kode ASC
-  `;
-
-  const [rows] = await pool.query(query, params);
-  return rows;
+  return result;
 };
 
 module.exports = {
