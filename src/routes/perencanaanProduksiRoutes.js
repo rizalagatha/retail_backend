@@ -44,5 +44,47 @@ router.post(
   checkPermission(MENU_ID, "edit"),
   perencanaanProduksiController.generateBulkSpk,
 );
+router.get(
+  "/template-ket",
+  verifyToken,
+  checkPermission(MENU_ID, "view"),
+  perencanaanProduksiController.getTemplateKet,
+);
+router.get(
+  "/template-ket/opsi",
+  verifyToken,
+  checkPermission(MENU_ID, "view"),
+  perencanaanProduksiController.getTemplateKetOpsi,
+);
+router.post(
+  "/template-ket/test",
+  verifyToken,
+  checkPermission(MENU_ID, "view"),
+  perencanaanProduksiController.testTemplateKet,
+);
+router.put(
+  "/template-ket/urut",
+  verifyToken,
+  checkPermission(MENU_ID, "edit"),
+  perencanaanProduksiController.urutTemplateKet,
+);
+router.post(
+  "/template-ket",
+  verifyToken,
+  checkPermission(MENU_ID, "edit"),
+  perencanaanProduksiController.saveTemplateKet,
+);
+router.put(
+  "/template-ket/:id",
+  verifyToken,
+  checkPermission(MENU_ID, "edit"),
+  perencanaanProduksiController.saveTemplateKet,
+);
+router.delete(
+  "/template-ket/:id",
+  verifyToken,
+  checkPermission(MENU_ID, "edit"),
+  perencanaanProduksiController.deleteTemplateKet,
+);
 
 module.exports = router;

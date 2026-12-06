@@ -1,4 +1,5 @@
 const perencanaanProduksiService = require("../services/perencanaanProduksiService");
+const templateKeteranganSpkService = require("../services/templateKeteranganSpkService");
 
 // Ganti fungsi getPriorityList dengan ini
 const getPriorityList = async (req, res) => {
@@ -105,6 +106,71 @@ const spkBeredarDetail = async (req, res) => {
   }
 };
 
+const kirimError = (res, error, label) => {
+  console.error(`Error in ${label}:`, error);
+  res
+    .status(error.status || 500)
+    .json({ success: false, message: error.message });
+};
+
+const getTemplateKet = async (req, res) => {
+  try {
+    const data = await templateKeteranganSpkService.getList();
+    res.json({ success: true, data });
+  } catch (error) {
+    kirimError(res, error, "getTemplateKet");
+  }
+};
+
+const getTemplateKetOpsi = async (req, res) => {
+  try {
+    const data = await templateKeteranganSpkService.getOpsi();
+    res.json({ success: true, data });
+  } catch (error) {
+    kirimError(res, error, "getTemplateKetOpsi");
+  }
+};
+
+const testTemplateKet = async (req, res) => {
+  try {
+    const data = await templateKeteranganSpkService.testMatch(req.body || {});
+    res.json({ success: true, data });
+  } catch (error) {
+    kirimError(res, error, "testTemplateKet");
+  }
+};
+
+const saveTemplateKet = async (req, res) => {
+  try {
+    const result = await templateKeteranganSpkService.saveTemplate(
+      req.body,
+      req.params.id,
+      req.user.kode,
+    );
+    res.json({ success: true, message: "Template tersimpan.", data: result });
+  } catch (error) {
+    kirimError(res, error, "saveTemplateKet");
+  }
+};
+
+const urutTemplateKet = async (req, res) => {
+  try {
+    await templateKeteranganSpkService.urutkan(req.body.ids, req.user.kode);
+    res.json({ success: true, message: "Urutan tersimpan." });
+  } catch (error) {
+    kirimError(res, error, "urutTemplateKet");
+  }
+};
+
+const deleteTemplateKet = async (req, res) => {
+  try {
+    await templateKeteranganSpkService.deleteTemplate(Number(req.params.id));
+    res.json({ success: true, message: "Template dihapus." });
+  } catch (error) {
+    kirimError(res, error, "deleteTemplateKet");
+  }
+};
+
 module.exports = {
   getPriorityList,
   getStoreDetails,
@@ -112,4 +178,10 @@ module.exports = {
   getKepentinganOptions,
   getDatelineRange,
   spkBeredarDetail,
+  getTemplateKet,
+  getTemplateKetOpsi,
+  testTemplateKet,
+  saveTemplateKet,
+  urutTemplateKet,
+  deleteTemplateKet,
 };
