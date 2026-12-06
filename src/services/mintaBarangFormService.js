@@ -4,6 +4,56 @@ const paretoService = require("./paretoService");
 // Minta yang lebih tua dari ini dianggap tidak lagi "dalam proses" saat menghitung stok efektif
 const MINTA_BATAS_HARI = 14;
 
+// ===== Konfigurasi Prioritas Permintaan Otomatis =====
+const KAIN_COMBED_24S = "COMBED 24S";
+const KAIN_POLO_CVC = "POLO LACOS CVC";
+
+// 5 warna pareto (sudah dinormalisasi: tanpa "#", uppercase)
+const WARNA_PARETO = new Set([
+  "HITAM",
+  "PUTIH",
+  "MARUN",
+  "NAVY/DONGKER",
+  "MERAH CABE",
+]);
+
+// Lengan yang dianggap Panjang / Pendek / Anak untuk Combed 24s
+const LENGAN_COMBED_24S = new Set([
+  "PANJANG",
+  "PENDEK",
+  "PANJANG ANAK",
+  "PENDEK ANAK",
+]);
+
+// Polo Lacos CVC Dewasa (tanpa ANAK)
+const LENGAN_POLO_DEWASA = new Set([
+  "PANJANG",
+  "PENDEK",
+  "KERAH PANJANG",
+  "KERAH PENDEK",
+]);
+
+// Hanya brg_tipe ini yang masuk prioritas (DTF/BORDIR/SABLON tidak)
+const TIPE_PRIORITAS = new Set(["POLOS"]);
+
+// Ukuran yang dihitung untuk ranking Top 10 artikel
+const SIZE_PARETO = ["S", "M", "L", "XL", "2XL"];
+const PARETO_TOP_N = 10;
+
+const normText = (v) =>
+  String(v || "")
+    .trim()
+    .toUpperCase();
+const normWarna = (v) => normText(v).replace(/^#/, "").trim();
+
+// Urut abjad: jenis kain > lengan > warna > ukuran > kode
+const compareAbjad = (a, b) =>
+  a.jenisKain.localeCompare(b.jenisKain) ||
+  a.lengan.localeCompare(b.lengan) ||
+  a.warna.localeCompare(b.warna) ||
+  a.ukuran.localeCompare(b.ukuran) ||
+  a.kode.localeCompare(b.kode);
+
 const getSudah = async (connection, soNomor, kode, ukuran, excludeMtNomor) => {
   const query = `
     SELECT IFNULL(SUM(mtd_jumlah), 0) AS total 
@@ -1111,13 +1161,37 @@ const generateAutomasiMintaBarang = async (user, options = {}) => {
       ]),
     );
 
+    // Klasifikasi barang untuk prioritas Combed 24s & Polo Lacos CVC Dewasa
+    const mapBarangInfo = new Map(
+      jenisKainData.map((r) => {
+        const jenisKain = normText(r.jeniskain) || "LAINNYA";
+        const lengan = normText(r.lengan);
+        const tipeOk = TIPE_PRIORITAS.has(normText(r.tipe));
+        const inScope =
+          tipeOk &&
+          ((jenisKain === KAIN_COMBED_24S && LENGAN_COMBED_24S.has(lengan)) ||
+            (jenisKain === KAIN_POLO_CVC && LENGAN_POLO_DEWASA.has(lengan)));
+        return [
+          r.kode,
+          {
+            jenisKain,
+            lengan,
+            warna: normWarna(r.warna),
+            inScope,
+            isWarnaPareto: WARNA_PARETO.has(normWarna(r.warna)),
+          },
+        ];
+      }),
+    );
+
     // =========================================================================
     // 5. HITUNG DEMAND DAN PISAHKAN JALUR PRIORITAS, NORMAL, & KOSONG
     // =========================================================================
-    const autoMintaPrioritasKritis = {}; // Top 10 size terlaris + stok toko < 5
-    const autoMintaPrioritasTerlaris = {}; // Top 10 size terlaris, stok >= 5 (tapi masih di bawah buffer)
-    const autoMintaNormal = {}; // Bukan top 10, dikelompokkan per jenis kain
-    const autoMintaKosong = {}; // Stok DC kurang
+    const autoMintaP1 = {}; // 5 warna pareto Combed 24s + Polo Lacos CVC Dewasa
+    const autoMintaP2 = {}; // Combed 24s + Polo Dewasa Top 10 (di luar P1)
+    const autoMintaP3 = {}; // Stok fisik toko < 1 (di luar P1 & P2)
+    const autoMintaNormal = {}; // Sisanya, per jenis kain
+    const autoMintaKosong = {}; // Stok DC kosong
 
     for (const buf of storeBuffers) {
       const k = makeKey(buf.cabang, buf.kode, buf.ukuran);
@@ -1148,39 +1222,44 @@ const generateAutomasiMintaBarang = async (user, options = {}) => {
           const currentDcStock = mapStokDc.get(dcKey) || 0;
           const jenisKain = mapJenisKain.get(buf.kode) || "LAINNYA";
 
+          const info = mapBarangInfo.get(buf.kode);
+
           const payload = {
             kode: buf.kode,
             ukuran: buf.ukuran,
             mino,
             cabang: buf.cabang,
             stokToko: stokFisik,
+            jenisKain,
+            lengan: info?.lengan || "",
+            warna: info?.warna || "",
           };
 
           if (currentDcStock > 10) {
-            // [UBAH] Prioritas sekarang 2 tingkat, berbasis Top 10 size
-            // terlaris per cabang (bukan lagi 1 tingkat berbasis stok<5 saja)
-            const paretoKey = `${buf.kode}|${buf.ukuran}`;
-            const isTop10ParetoSize =
-              paretoSetByCabang[buf.cabang]?.has(paretoKey);
+            const isTop10Pareto = paretoSetByCabang[buf.cabang]?.has(
+              `${buf.kode}|${buf.ukuran}`,
+            );
 
-            if (isTop10ParetoSize && stokFisik < 5) {
-              // Tier 1: size top 10 terlaris DAN stok fisik toko < 5 — paling kritis
-              if (!autoMintaPrioritasKritis[buf.cabang])
-                autoMintaPrioritasKritis[buf.cabang] = [];
-              autoMintaPrioritasKritis[buf.cabang].push(payload);
-            } else if (isTop10ParetoSize) {
-              // Tier 2: size top 10 terlaris, stok fisik >= 5 (tapi tetap di bawah buffer)
-              if (!autoMintaPrioritasTerlaris[buf.cabang])
-                autoMintaPrioritasTerlaris[buf.cabang] = [];
-              autoMintaPrioritasTerlaris[buf.cabang].push(payload);
+            if (info?.inScope && info.isWarnaPareto) {
+              // P1: 5 warna pareto (Combed 24s & Polo Dewasa)
+              if (!autoMintaP1[buf.cabang]) autoMintaP1[buf.cabang] = [];
+              autoMintaP1[buf.cabang].push(payload);
+            } else if (info?.inScope && isTop10Pareto) {
+              // P2: Top 10 di luar 5 warna (Combed 24s & Polo Dewasa)
+              if (!autoMintaP2[buf.cabang]) autoMintaP2[buf.cabang] = [];
+              autoMintaP2[buf.cabang].push(payload);
+            } else if (stokFisik < 1) {
+              // P3: stok fisik toko habis (semua barang)
+              if (!autoMintaP3[buf.cabang]) autoMintaP3[buf.cabang] = [];
+              autoMintaP3[buf.cabang].push(payload);
             } else {
-              // Tier 3: Normal — dikelompokkan per jenis kain
+              // P4: sisanya, per jenis kain
               const groupKey = `${buf.cabang}|${jenisKain}`;
               if (!autoMintaNormal[groupKey]) autoMintaNormal[groupKey] = [];
               autoMintaNormal[groupKey].push(payload);
             }
           } else {
-            // Tier 4: Masuk ke grup STOK DC KOSONG
+            // Stok DC <= 10: jalur STOK DC KOSONG
             if (!autoMintaKosong[buf.cabang]) autoMintaKosong[buf.cabang] = [];
             autoMintaKosong[buf.cabang].push(payload);
           }
@@ -1217,8 +1296,8 @@ const generateAutomasiMintaBarang = async (user, options = {}) => {
       itemsArray,
       applyLimit = true,
     ) => {
-      // Sortir item dari yang stoknya paling sedikit (paling kritis)
-      const sortedItems = itemsArray.sort((a, b) => a.stokToko - b.stokToko);
+      // Urut abjad (jenis kain > lengan > warna > ukuran) untuk memudahkan penyiapan
+      const sortedItems = [...itemsArray].sort(compareAbjad);
 
       const chunks = [];
       let currentChunk = [];
@@ -1278,24 +1357,36 @@ const generateAutomasiMintaBarang = async (user, options = {}) => {
       }
     };
 
-    // --- 6A. INSERT JALUR PRIORITAS KRITIS (TOP 10 TERLARIS + STOK <5, LIMIT 120) ---
-    for (const [cabang, items] of Object.entries(autoMintaPrioritasKritis)) {
+    // --- 6A. PRIORITAS 1: 5 WARNA PARETO (LIMIT 120) ---
+    for (const [cabang, items] of Object.entries(autoMintaP1)) {
       if (items.length > 0) {
         await processInsert(
           cabang,
-          "AUTO REPLENISHMENT - PRIORITAS KRITIS (TOP 10 TERLARIS, STOK <5)",
+          "AUTO REPLENISHMENT - PRIORITAS 1 (5 WARNA PARETO)",
           items,
           true,
         );
       }
     }
 
-    // --- 6B. INSERT JALUR PRIORITAS TERLARIS (TOP 10 TERLARIS, LIMIT 120) ---
-    for (const [cabang, items] of Object.entries(autoMintaPrioritasTerlaris)) {
+    // --- 6B. PRIORITAS 2: TOP 10 DI LUAR 5 WARNA (LIMIT 120) ---
+    for (const [cabang, items] of Object.entries(autoMintaP2)) {
       if (items.length > 0) {
         await processInsert(
           cabang,
-          "AUTO REPLENISHMENT - PRIORITAS (TOP 10 TERLARIS)",
+          "AUTO REPLENISHMENT - PRIORITAS 2 (TOP 10 COMBED 24S & POLO)",
+          items,
+          true,
+        );
+      }
+    }
+
+    // --- 6B2. PRIORITAS 3: STOK TOKO < 1 (LIMIT 120) ---
+    for (const [cabang, items] of Object.entries(autoMintaP3)) {
+      if (items.length > 0) {
+        await processInsert(
+          cabang,
+          "AUTO REPLENISHMENT - PRIORITAS 3 (STOK TOKO < 1)",
           items,
           true,
         );
