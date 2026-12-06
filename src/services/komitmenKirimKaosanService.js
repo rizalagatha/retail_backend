@@ -1,0 +1,496 @@
+const pool = require("../config/database");
+
+// ── Komitmen Kirim Kaosan (P04, divisi 3) — SALINAN READ ONLY dari MANKSI ──
+// Pool Retail memakai schema default `retail`: tabel retail ditulis TANPA prefix,
+// tabel MANKSI ditulis dengan prefix `kencanaprint.`.
+// Aturan status/Konseling/Qty Jadi harus sama dengan MANKSI
+// (penjadwalanPpicService.getKaosanBrowse). Ubah di sana → ubah di sini.
+const KAOSAN_CAB = "P04";
+const KAOSAN_DIVISI = 3;
+const KAOSAN_MULAI = "2026-12-07"; // Senin pertama header Kaosan; sebelum ini = "SO Lama"
+const KAOSAN_LAMA_DARI = "2025-01-01";
+const KAOSAN_GUDANG_STBJ = "WH003";
+const TAB_VALID = ["RETAIL", "DC"];
+const SUB_VALID = [
+  "SEMUA",
+  "BELUM_PLANNING",
+  "PERLU_RESCHEDULE",
+  "MONITORING_KONSELING",
+  "MONITORING_PRODUKSI",
+  "SELESAI",
+  "SO_LAMA",
+];
+
+const hariIniJakarta = () =>
+  new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Jakarta" });
+
+const geserHari = (ymd, n) => {
+  const d = new Date(`${ymd}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+};
+
+const selisihHari = (a, b) =>
+  Math.round(
+    (Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86400000,
+  );
+
+// Sabtu penutup minggu (Senin-Sabtu) dari tanggal tersebut
+const sabtuMinggu = (ymd) => {
+  const dow = new Date(`${ymd}T00:00:00Z`).getUTCDay(); // 0 = Minggu
+  return geserHari(ymd, dow === 0 ? -1 : 6 - dow);
+};
+
+// Status diturunkan dari tanggal + Qty Jadi, tidak disimpan.
+const tentukanStatusKaosan = (r, hari) => {
+  if (r.Closed || r.QtyJadi >= r.QtyPesan) return "SELESAI";
+  if (!r.TglPlanning) return "BELUM_PLANNING";
+  if (r.TglReschedule) return r.TglReschedule < hari ? "KONSELING" : "BERJALAN";
+  if (r.TglPlanning >= hari) return "BERJALAN";
+  return hari <= sabtuMinggu(r.TglPlanning) ? "PERLU_RESCHEDULE" : "KONSELING";
+};
+
+const PERIODE_OK = (s) =>
+  typeof s === "string" && /^\d{4}-\d{2}-\d{2}$/.test(s);
+
+// Langkah 1-6 getKaosanBrowse (MANKSI): ambil baris + Qty Jadi + Status + Konseling.
+// denganLama=false → lewati SO Lama/SPK Lama (rekap tidak butuh, dan query-nya berat).
+// tglMulai/tglAkhir (opsional) membatasi header lewat pjw_tgl1 di SQL.
+const ambilBaris = async ({
+  tab,
+  hari,
+  denganLama = true,
+  tglMulai = null,
+  tglAkhir = null,
+}) => {
+  const isRetail = tab === "RETAIL" ? 1 : 0;
+
+  const filterPeriode = [];
+  const paramPeriode = [];
+  if (tglMulai) {
+    filterPeriode.push("h.pjw_tgl1 >= ?");
+    paramPeriode.push(tglMulai);
+  }
+  if (tglAkhir) {
+    filterPeriode.push("h.pjw_tgl1 <= ?");
+    paramPeriode.push(tglAkhir);
+  }
+  const sqlPeriode = filterPeriode.length
+    ? ` AND ${filterPeriode.join(" AND ")}`
+    : "";
+
+  // 1) Baris yang sudah ada di header mingguan Kaosan
+  const [inHdr] = await pool.query(
+    `SELECT d.pjwd_id AS PjwdId, h.pjw_nomor AS PjwNomor,
+            DATE_FORMAT(h.pjw_tgl1, '%Y-%m-%d') AS PjwTgl1,
+            DATE_FORMAT(h.pjw_tgl2, '%Y-%m-%d') AS PjwTgl2,
+            d.pjwd_so_nomor AS Nomor,
+            IF(so.so_nomor IS NOT NULL, 'SO', 'SPK') AS Sumber,
+            COALESCE(so.so_nama, spkl.spk_nama, '') AS Nama,
+            DATE_FORMAT(COALESCE(so.so_tanggal, spkl.spk_tanggal), '%Y-%m-%d') AS Tanggal,
+            DATE_FORMAT(COALESCE(so.so_dateline, spkl.spk_dateline), '%Y-%m-%d') AS Dateline,
+            COALESCE(so.so_jumlah, spkl.spk_jumlah, 0) AS QtyPesan,
+            COALESCE(spkso.spk_nomor, spkl.spk_nomor) AS SpkRef,
+            IFNULL(so.so_close, 0) AS SoClose,
+            DATE_FORMAT(COALESCE(spkso.spk_tanggal_closed, spkl.spk_tanggal_closed), '%Y-%m-%d') AS TglClosedSpk,
+            d.pjwd_rencana AS Rencana,
+            d.pjwd_qty_jadi_awal AS QtyJadiAwal,
+            DATE_FORMAT(COALESCE(d.pjwd_tgl_planning, d.pjwd_tgl_kesepakatan), '%Y-%m-%d') AS TglPlanning,
+            DATE_FORMAT(d.pjwd_tgl_reschedule, '%Y-%m-%d') AS TglReschedule
+     FROM kencanaprint.tpenjadwalan_ppic_dtl d
+     INNER JOIN kencanaprint.tpenjadwalan_ppic_hdr h ON h.pjw_nomor = d.pjwd_pjw_nomor
+     LEFT JOIN kencanaprint.tsalesorder so ON so.so_nomor = d.pjwd_so_nomor
+     LEFT JOIN kencanaprint.tspk spkso
+       ON so.so_nomor IS NOT NULL
+       AND spkso.spk_so_ref = CONVERT(d.pjwd_so_nomor USING latin1)
+     LEFT JOIN kencanaprint.tspk spkl
+       ON so.so_nomor IS NULL
+       AND spkl.spk_nomor = CONVERT(d.pjwd_so_nomor USING latin1)
+     WHERE h.pjw_cab = ? AND h.pjw_divisi = ?
+       AND d.pjwd_tipe <> 'MAP' AND d.pjwd_so_nomor IS NOT NULL
+       AND (IF(IFNULL(COALESCE(so.so_invdc, spkl.spk_invdc), '') <> '', 1, 0)) = ?${sqlPeriode}`,
+    [KAOSAN_CAB, KAOSAN_DIVISI, isRetail, ...paramPeriode],
+  );
+
+  let soLama = [];
+  let spkLama = [];
+  if (denganLama) {
+    // 2) SO lama: belum ada di header mana pun, dateline sebelum header Kaosan dimulai
+    [soLama] = await pool.query(
+      `SELECT so.so_nomor AS Nomor, 'SO' AS Sumber, so.so_nama AS Nama,
+              DATE_FORMAT(so.so_tanggal, '%Y-%m-%d') AS Tanggal,
+              DATE_FORMAT(so.so_dateline, '%Y-%m-%d') AS Dateline,
+              so.so_jumlah AS QtyPesan, spk.spk_nomor AS SpkRef,
+              IFNULL(so.so_close, 0) AS SoClose,
+              DATE_FORMAT(spk.spk_tanggal_closed, '%Y-%m-%d') AS TglClosedSpk
+       FROM kencanaprint.tsalesorder so
+       LEFT JOIN kencanaprint.tspk spk ON spk.spk_so_ref = CONVERT(so.so_nomor USING latin1)
+       WHERE so.so_cab = ? AND so.so_divisi = ? AND so.so_aktif = 'Y'
+         AND IFNULL(so.so_close, 0) = 0
+         AND so.so_dateline >= ? AND so.so_dateline < ?
+         AND (IF(IFNULL(so.so_invdc, '') <> '', 1, 0)) = ?
+         AND NOT EXISTS (
+           SELECT 1 FROM kencanaprint.tpenjadwalan_ppic_dtl x WHERE x.pjwd_so_nomor = so.so_nomor)`,
+      [KAOSAN_CAB, KAOSAN_DIVISI, KAOSAN_LAMA_DARI, KAOSAN_MULAI, isRetail],
+    );
+
+    // 3) SPK lama (tanpa SO, tanpa prefix "SPK-"): unit-nya SPK itu sendiri
+    [spkLama] = await pool.query(
+      `SELECT p.spk_nomor AS Nomor, 'SPK' AS Sumber, p.spk_nama AS Nama,
+              DATE_FORMAT(p.spk_tanggal, '%Y-%m-%d') AS Tanggal,
+              DATE_FORMAT(p.spk_dateline, '%Y-%m-%d') AS Dateline,
+              p.spk_jumlah AS QtyPesan, p.spk_nomor AS SpkRef, 0 AS SoClose,
+              DATE_FORMAT(p.spk_tanggal_closed, '%Y-%m-%d') AS TglClosedSpk
+       FROM kencanaprint.tspk p
+       WHERE LEFT(p.spk_nomor, 4) <> 'SPK-'
+         AND EXISTS (SELECT 1 FROM kencanaprint.tspk_dc c WHERE c.spkd_nomor = p.spk_nomor)
+         AND p.spk_dateline >= ? AND p.spk_dateline < ?
+         AND (p.spk_tanggal_closed IS NULL OR p.spk_tanggal_closed = '0000-00-00')
+         AND (IF(IFNULL(p.spk_invdc, '') <> '', 1, 0)) = ?
+         AND NOT EXISTS (
+           SELECT 1 FROM kencanaprint.tpenjadwalan_ppic_dtl x
+           WHERE x.pjwd_so_nomor = CONVERT(p.spk_nomor USING utf8mb4))`,
+      [KAOSAN_LAMA_DARI, KAOSAN_MULAI, isRetail],
+    );
+  }
+
+  // Satu SO satu SPK; buang duplikat bila ada SPK ganda pada satu baris detail
+  const unik = new Map();
+  for (const r of inHdr) if (!unik.has(r.PjwdId)) unik.set(r.PjwdId, r);
+  const rows = [
+    ...[...unik.values()].map((r) => ({ ...r, Lama: false })),
+    ...soLama.map((r) => ({ ...r, Lama: true })),
+    ...spkLama.map((r) => ({ ...r, Lama: true })),
+  ];
+
+  // 4) Qty Jadi: kumulatif STBJ gudang WH003 per SPK
+  const refs = [...new Set(rows.map((r) => r.SpkRef).filter(Boolean))];
+  const stbj = {};
+  if (refs.length) {
+    const [stbjRows] = await pool.query(
+      `SELECT td.stbjd_spk_nomor AS ref, SUM(td.stbjd_jumlah) AS jadi,
+              DATE_FORMAT(MAX(th.stbj_tanggal), '%Y-%m-%d') AS tglTerakhir
+       FROM kencanaprint.tstbj_dtl td
+       INNER JOIN kencanaprint.tstbj_hdr th ON th.stbj_nomor = td.stbjd_stbj_nomor
+       WHERE th.stbj_gdg_kode = ? AND td.stbjd_spk_nomor IN (?)
+       GROUP BY td.stbjd_spk_nomor`,
+      [KAOSAN_GUDANG_STBJ, refs],
+    );
+    stbjRows.forEach((r) => (stbj[r.ref] = r));
+  }
+
+  // 5) Snapshot konseling (bila sudah ada) + jumlah catatan
+  const nomorHdr = rows.filter((r) => !r.Lama).map((r) => r.Nomor);
+  const konseling = {};
+  if (nomorHdr.length) {
+    const [kRows] = await pool.query(
+      `SELECT k.pkn_so_nomor AS nomor,
+              DATE_FORMAT(k.pkn_tgl_masuk, '%Y-%m-%d') AS tglMasuk,
+              k.pkn_qty_jadi AS qtyJadi, k.pkn_umur_so_hari AS umurSo,
+              k.pkn_status AS status,
+              DATE_FORMAT(k.pkn_tgl_close, '%Y-%m-%d') AS tglClose,
+              (SELECT COUNT(*) FROM kencanaprint.tpenjadwalan_ppic_konseling_cat c
+               WHERE c.pkc_pkn_id = k.pkn_id) AS jmlCatatan
+       FROM kencanaprint.tpenjadwalan_ppic_konseling k
+       WHERE k.pkn_so_nomor IN (?)`,
+      [nomorHdr],
+    );
+    kRows.forEach((r) => (konseling[r.nomor] = r));
+  }
+
+  // 6) Kolom turunan
+  for (const r of rows) {
+    const j = stbj[r.SpkRef];
+    r.QtyPesan = Number(r.QtyPesan) || 0;
+    r.QtyJadi = Number(j?.jadi) || 0;
+    r.SisaKurang = Math.max(r.QtyPesan - r.QtyJadi, 0);
+    r.Closed = Number(r.SoClose) === 1 || !!r.TglClosedSpk;
+    r.StatusProgres =
+      r.QtyJadi <= 0
+        ? "BELUM_MULAI"
+        : r.QtyJadi >= r.QtyPesan
+          ? "SELESAI"
+          : "SEBAGIAN";
+    delete r.SoClose;
+    if (r.Lama) {
+      r.Status = "SO_LAMA";
+      continue;
+    }
+    r.Status = tentukanStatusKaosan(r, hari);
+    const k = konseling[r.Nomor];
+    r.AdaKonseling = !!k;
+    if (r.Status === "KONSELING" || k) {
+      const masuk =
+        k?.tglMasuk ||
+        geserHari(r.TglReschedule || sabtuMinggu(r.TglPlanning), 1);
+      const akhir =
+        k?.tglClose || (r.Status === "SELESAI" ? j?.tglTerakhir || hari : hari);
+      r.Konseling = {
+        TglMasuk: masuk,
+        QtyJadiMasuk: k ? Number(k.qtyJadi) : r.QtyJadi,
+        UmurSoMasuk: k
+          ? Number(k.umurSo)
+          : Math.max(selisihHari(r.Tanggal, masuk), 0),
+        UmurKonseling: Math.max(selisihHari(masuk, akhir), 0),
+        Status:
+          k?.status === "CLOSE"
+            ? "CLOSE"
+            : r.Status === "SELESAI"
+              ? "SELESAI"
+              : "OPEN",
+        TglClose: k?.tglClose || null,
+        JumlahCatatan: Number(k?.jmlCatatan) || 0,
+        Snapshot: !!k,
+      };
+    }
+  }
+  return rows;
+};
+
+// Kolom khusus tab DC: Pareto 5 besar (30 hari, semua cabang) + Stok Riil DC.
+// Tabel retail (tinv_*, tbarangdc, tmasterstok, tpacking_list_*) tanpa prefix.
+const tambahkanKolomDc = async (rows, hari) => {
+  const kunci = (kode, ukuran) =>
+    `${String(kode).trim()}|${String(ukuran || "")
+      .trim()
+      .toUpperCase()}`;
+
+  const item = {}; // nomor -> { kunci: { kode, ukuran, qtyOrder } }
+  const tambah = (nomor, kode, ukuran, qty) => {
+    if (!kode) return;
+    const k = kunci(kode, ukuran);
+    const per = (item[nomor] = item[nomor] || {});
+    per[k] = per[k] || {
+      kode: String(kode).trim(),
+      ukuran: String(ukuran || "").trim(),
+      qtyOrder: 0,
+    };
+    per[k].qtyOrder += Number(qty) || 0;
+  };
+  const soNomor = rows.filter((r) => r.Sumber === "SO").map((r) => r.Nomor);
+  const spkNomor = rows.filter((r) => r.Sumber === "SPK").map((r) => r.Nomor);
+  if (soNomor.length) {
+    const [a] = await pool.query(
+      `SELECT sok_so_nomor AS nomor, sok_kode AS kode, sok_ukuran AS ukuran, sok_qtyorder AS qty
+       FROM kencanaprint.tsalesorder_kaosan WHERE sok_so_nomor IN (?)`,
+      [soNomor],
+    );
+    a.forEach((x) => tambah(x.nomor, x.kode, x.ukuran, x.qty));
+  }
+  if (spkNomor.length) {
+    const [b] = await pool.query(
+      `SELECT spkd_nomor AS nomor, spkd_kode AS kode, spkd_ukuran AS ukuran, spkd_qtyorder AS qty
+       FROM kencanaprint.tspk_dc WHERE spkd_nomor IN (?)`,
+      [spkNomor],
+    );
+    b.forEach((x) => tambah(x.nomor, x.kode, x.ukuran, x.qty));
+  }
+
+  // Pareto: 5 kode barang terlaris 30 hari terakhir, semua cabang retail
+  const [paretoRows] = await pool.query(
+    `SELECT a.brg_kode AS kode,
+            MAX(TRIM(CONCAT_WS(' ', a.brg_jeniskaos, a.brg_tipe, a.brg_lengan, a.brg_jeniskain, a.brg_warna))) AS nama,
+            SUM(d.invd_jumlah) AS qty
+     FROM tinv_hdr h
+     INNER JOIN tinv_dtl d ON d.invd_inv_nomor = h.inv_nomor
+     INNER JOIN tbarangdc a ON a.brg_kode = d.invd_kode
+     WHERE h.inv_sts_pro = 0 AND h.inv_tanggal BETWEEN ? AND ?
+       AND a.brg_logstok = 'Y' AND a.brg_kode <> '2500053'
+     GROUP BY a.brg_kode
+     ORDER BY qty DESC, a.brg_kode ASC
+     LIMIT 5`,
+    [geserHari(hari, -30), hari],
+  );
+  const pareto = paretoRows.map((p) => ({
+    kode: p.kode,
+    nama: p.nama || "",
+    qty: Number(p.qty) || 0,
+  }));
+  const top5 = new Set(pareto.map((p) => p.kode));
+
+  const kodeSemua = [
+    ...new Set(
+      Object.values(item).flatMap((per) =>
+        Object.values(per).map((i) => i.kode),
+      ),
+    ),
+  ];
+  const stok = {};
+  const beredar = {};
+  const info = {};
+  if (kodeSemua.length) {
+    // Stok KDC (mst_aktif = 'Y') dikurangi packing list beredar (belum jadi Surat Jalan)
+    const [st] = await pool.query(
+      `SELECT mst_brg_kode AS kode, mst_ukuran AS ukuran,
+              SUM(mst_stok_in - mst_stok_out) AS qty
+       FROM tmasterstok
+       WHERE mst_cab = 'KDC' AND mst_aktif = 'Y' AND mst_brg_kode IN (?)
+       GROUP BY mst_brg_kode, mst_ukuran`,
+      [kodeSemua],
+    );
+    st.forEach((x) => (stok[kunci(x.kode, x.ukuran)] = Number(x.qty) || 0));
+
+    const [pl] = await pool.query(
+      `SELECT d.pld_kode AS kode, d.pld_ukuran AS ukuran, SUM(d.pld_jumlah) AS qty
+       FROM tpacking_list_dtl d
+       INNER JOIN tpacking_list_hdr h ON h.pl_nomor = d.pld_nomor
+       WHERE h.pl_status = 'O' AND IFNULL(h.pl_sj_nomor, '') = ''
+         AND d.pld_kode IN (?)
+       GROUP BY d.pld_kode, d.pld_ukuran`,
+      [kodeSemua],
+    );
+    pl.forEach((x) => (beredar[kunci(x.kode, x.ukuran)] = Number(x.qty) || 0));
+
+    // Warna dan bahan kain dari master barang DC
+    const [br] = await pool.query(
+      `SELECT brg_kode AS kode, brg_warna AS warna, brg_jeniskain AS bahan
+       FROM tbarangdc WHERE brg_kode IN (?)`,
+      [kodeSemua],
+    );
+    br.forEach((x) => (info[String(x.kode).trim()] = x));
+  }
+
+  for (const r of rows) {
+    const daftar = Object.entries(item[r.Nomor] || {}).map(([k, i]) => {
+      const s = stok[k] || 0;
+      const b = beredar[k] || 0;
+      return {
+        ...i,
+        warna: info[i.kode]?.warna || "",
+        bahan: info[i.kode]?.bahan || "",
+        stok: s,
+        beredar: b,
+        riil: Math.max(s - b, 0),
+        pareto: top5.has(i.kode),
+      };
+    });
+    r.ItemDc = daftar;
+    r.StokRiilDc = daftar.reduce((t, i) => t + i.riil, 0);
+    r.Pareto = daftar.some((i) => i.pareto);
+  }
+  return pareto;
+};
+
+// Browse Komitmen Kirim Kaosan (read only, tanpa Aksi)
+const getBrowse = async ({
+  tab = "DC",
+  sub = "SEMUA",
+  startDate = null,
+  endDate = null,
+} = {}) => {
+  const tabUp = String(tab).toUpperCase();
+  if (!TAB_VALID.includes(tabUp)) throw new Error("Tab tidak dikenal.");
+  if (!SUB_VALID.includes(sub)) throw new Error("Sub-tab tidak dikenal.");
+  const hari = hariIniJakarta();
+  const rows = await ambilBaris({ tab: tabUp, hari });
+
+  // Sub-tab "kerja" tidak dibatasi periode agar pekerjaan minggu lalu
+  // yang belum selesai tetap terlihat.
+  const dalamPeriode = (r) =>
+    (!startDate || r.PjwTgl1 >= startDate) &&
+    (!endDate || r.PjwTgl1 <= endDate);
+  const anggota = {
+    SEMUA: (r) => !r.Lama && dalamPeriode(r),
+    BELUM_PLANNING: (r) => !r.Lama && r.Status === "BELUM_PLANNING",
+    PERLU_RESCHEDULE: (r) => !r.Lama && r.Status === "PERLU_RESCHEDULE",
+    MONITORING_KONSELING: (r) =>
+      !r.Lama && (r.Status === "KONSELING" || r.AdaKonseling),
+    MONITORING_PRODUKSI: (r) =>
+      !r.Lama && (r.Status === "BERJALAN" || r.Status === "PERLU_RESCHEDULE"),
+    SELESAI: (r) => !r.Lama && r.Status === "SELESAI" && dalamPeriode(r),
+    SO_LAMA: (r) =>
+      r.Lama && r.Status === "SO_LAMA" && r.QtyJadi < r.QtyPesan && !r.Closed,
+  };
+
+  const counts = {};
+  for (const [k, fn] of Object.entries(anggota))
+    counts[k] = rows.filter(fn).length;
+
+  const urut = (a, b) =>
+    String(a.PjwTgl1 || a.Dateline).localeCompare(
+      String(b.PjwTgl1 || b.Dateline),
+    ) ||
+    String(a.Tanggal).localeCompare(String(b.Tanggal)) ||
+    String(a.Nomor).localeCompare(String(b.Nomor));
+
+  const hasil = rows.filter(anggota[sub]).sort(urut);
+  const pareto = tabUp === "DC" ? await tambahkanKolomDc(hasil, hari) : [];
+  return { Hari: hari, Counts: counts, Rows: hasil, Pareto: pareto };
+};
+
+// Rekap Planning per Week (dashboard). Satuan = SO (SPK lama = SPK itu sendiri).
+// Selesai = LEAST(Rencana, GREATEST(QtyJadi - baseline, 0)); baseline NULL dibaca 0.
+const getRekapPerWeek = async ({ startDate = null, endDate = null } = {}) => {
+  const hari = hariIniJakarta();
+  const tglMulai = PERIODE_OK(startDate) ? startDate : null;
+  const tglAkhir = PERIODE_OK(endDate) ? endDate : null;
+
+  const rekapTab = async (tab) => {
+    const rows = await ambilBaris({
+      tab,
+      hari,
+      denganLama: false,
+      tglMulai,
+      tglAkhir,
+    });
+    const perMinggu = new Map();
+    for (const r of rows) {
+      if (r.Lama || !r.TglPlanning) continue; // hanya yang sudah diplanning
+      const rencana = Number(r.Rencana) || 0;
+      const awal = Number(r.QtyJadiAwal) || 0;
+      const selesai = Math.min(rencana, Math.max(r.QtyJadi - awal, 0));
+      const baris = {
+        Nomor: r.Nomor,
+        Sumber: r.Sumber,
+        SpkRef: r.SpkRef || null,
+        Nama: r.Nama,
+        TglPlanning: r.TglPlanning,
+        TglReschedule: r.TglReschedule || null,
+        Status: r.Status,
+        Rencana: rencana,
+        Selesai: selesai,
+        Belum: rencana - selesai,
+        Persen: rencana > 0 ? Math.round((selesai / rencana) * 1000) / 10 : 0,
+      };
+      let w = perMinggu.get(r.PjwNomor);
+      if (!w) {
+        w = {
+          PjwNomor: r.PjwNomor,
+          Tgl1: r.PjwTgl1,
+          Tgl2: r.PjwTgl2,
+          JumlahSo: 0,
+          TotalPlanning: 0,
+          Selesai: 0,
+          Belum: 0,
+          Persen: 0,
+          Rows: [],
+        };
+        perMinggu.set(r.PjwNomor, w);
+      }
+      w.JumlahSo += 1;
+      w.TotalPlanning += rencana;
+      w.Selesai += selesai;
+      w.Belum += rencana - selesai;
+      w.Rows.push(baris);
+    }
+    const hasil = [...perMinggu.values()].sort((a, b) =>
+      a.Tgl1.localeCompare(b.Tgl1),
+    );
+    for (const w of hasil) {
+      w.Persen =
+        w.TotalPlanning > 0
+          ? Math.round((w.Selesai / w.TotalPlanning) * 1000) / 10
+          : 0;
+      w.Rows.sort((a, b) => a.Nomor.localeCompare(b.Nomor));
+    }
+    return hasil;
+  };
+
+  const [retail, dc] = await Promise.all([rekapTab("RETAIL"), rekapTab("DC")]);
+  return { Hari: hari, Retail: retail, Dc: dc };
+};
+
+module.exports = {
+  getBrowse,
+  getRekapPerWeek,
+};

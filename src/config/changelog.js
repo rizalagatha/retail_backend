@@ -5,6 +5,7 @@ const changelogs = {
       {
         title: "Pembaruan",
         items: [
+          "Kloning Komitmen Kirim Kaosan dari MANKSI untuk DC",
           "Penambahan Kolom Timestamp STBJ pada menu Terima STBJ.",
           "Tambahan Pengkategorian pada saat Close Penawaran, di samping alasan close yang diinputkan oleh SC.",
           "Perbaikan export data pada semua halaman, agar dapat export semua baris data.",

@@ -228,6 +228,7 @@ const approvalMobileRoutes = require("./routes/approvalMobileRoutes");
 const perencanaanProduksiRoutes = require("./routes/perencanaanProduksiRoutes");
 const laporanProduktivitasRoutes = require("./routes/laporanProduktivitasRoutes");
 const soManksiViewRoutes = require("./routes/soManksiViewRoutes");
+const komitmenKirimKaosanRoutes = require("./routes/komitmenKirimKaosanRoutes");
 
 const app = express();
 // Di belakang nginx (1 hop): req.ip = IP asli pengunjung, bukan 127.0.0.1
@@ -707,6 +708,11 @@ app.use("/api/customer-visit", clientCertAuth, customerVisitRoutes);
 app.use("/api/tools/approval-mobile", clientCertAuth, approvalMobileRoutes);
 app.use("/api/dc-planning", clientCertAuth, perencanaanProduksiRoutes);
 app.use("/api/so-manksi", clientCertAuth, soManksiViewRoutes);
+app.use(
+  "/api/komitmen-kirim-kaosan",
+  clientCertAuth,
+  komitmenKirimKaosanRoutes,
+);
 app.use(
   "/api/laporan-produktivitas",
   clientCertAuth,
