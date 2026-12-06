@@ -907,6 +907,7 @@ const generateAutomasiMintaBarang = async (user, options = {}) => {
         AND b2.brgd_min > 0 
         AND b2.brgd_cab IN (?)
         AND a.brg_warna NOT LIKE '%STICKER%'
+        AND IFNULL(TRIM(a.brg_jeniskaos), '') <> ''
     `,
       [activeCabangs],
     );
