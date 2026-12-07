@@ -249,10 +249,17 @@ const PROMO_KF1 = {
 const PROMO_KF1_STICKER = {
   proNomor: "PRO-2026-026",
   cabang: "KF1",
-  namaContains: "KIDDIFY PENDEK",
   stickerKode: "2500053",
   stickerUkuran: "A8",
 };
+
+// Mirror dari promoConfig.ts, harus sama persis
+const KF1_STICKER_EXCLUDE_NAMA = [
+  "KIDDIFY LEGGING",
+  "KIDDIFY LONG 7/8 PANT",
+  "KIDDIFY SHORT PANT",
+];
+const KF1_STICKER_KODES = ["2500053", "2500060"];
 
 const B3G1_SIZE_ORDER = {
   XS: 1,
@@ -435,20 +442,27 @@ const validateKf1FreeGift = async (connection, items, cabang, header) => {
  * Validasi server-side free Sticker DTF A8 (1 pcs per pcs kaos KIDDIFY PENDEK).
  * Baris sticker = kode 2500053 ukuran A8 harga 0. Tanpa baris itu, tidak ada yang divalidasi.
  */
+const isKf1StickerEligibleLine = (item) => {
+  if (!item.kode || item.isFreeGift) return false;
+  if (KF1_STICKER_KODES.includes(String(item.kode).trim())) return false;
+  const nama = (item.nama || "").toUpperCase();
+  return !KF1_STICKER_EXCLUDE_NAMA.some((x) => nama.includes(x));
+};
+
 const validateKf1Sticker = async (connection, items, cabang) => {
   const stickers = items.filter(
     (i) =>
       !i.isFreeGift &&
       String(i.kode || "").trim() === PROMO_KF1_STICKER.stickerKode &&
-      String(i.ukuran || "")
-        .toUpperCase()
-        .trim() === PROMO_KF1_STICKER.stickerUkuran &&
-      Number(i.harga || 0) === 0,
+      (i.ukuran || "").toUpperCase().trim() ===
+        PROMO_KF1_STICKER.stickerUkuran &&
+      Number(i.harga) === 0 &&
+      Number(i.jumlah) > 0,
   );
   if (stickers.length === 0) return;
 
   if (cabang !== PROMO_KF1_STICKER.cabang) {
-    throw new Error("Free Sticker DTF A8 hanya berlaku di cabang KF1.");
+    throw new Error("Sticker DTF A8 gratis hanya berlaku di cabang KF1.");
   }
 
   const [promoRows] = await connection.query(
@@ -462,26 +476,18 @@ const validateKf1Sticker = async (connection, items, cabang) => {
   );
   if (promoRows.length === 0) {
     throw new Error(
-      "Promo Free Sticker DTF A8 tidak aktif untuk cabang/tanggal ini.",
+      "Promo Sticker DTF A8 gratis tidak aktif untuk cabang/tanggal ini.",
     );
   }
 
-  const stickerQty = stickers.reduce(
-    (sum, i) => sum + Number(i.jumlah || 0),
-    0,
-  );
-  const kaosQty = items
-    .filter(
-      (i) =>
-        i.kode &&
-        !i.isFreeGift &&
-        (i.nama || "").toUpperCase().includes(PROMO_KF1_STICKER.namaContains),
-    )
-    .reduce((sum, i) => sum + Number(i.jumlah || 0), 0);
+  const stickerQty = stickers.reduce((s, i) => s + Number(i.jumlah), 0);
+  const eligibleQty = items
+    .filter((i) => Number(i.jumlah) > 0 && isKf1StickerEligibleLine(i))
+    .reduce((s, i) => s + Number(i.jumlah), 0);
 
-  if (stickerQty > kaosQty) {
+  if (stickerQty > eligibleQty) {
     throw new Error(
-      `Free Sticker A8 melebihi jatah: ${stickerQty} pcs, kaos KIDDIFY PENDEK hanya ${kaosQty} pcs.`,
+      `Sticker DTF A8 gratis (${stickerQty} pcs) melebihi jumlah kaos yang dibeli (${eligibleQty} pcs). Celana (Legging, Long 7/8 Pant, Short Pant) tidak dihitung.`,
     );
   }
 };
