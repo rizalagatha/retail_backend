@@ -2571,7 +2571,12 @@ const saveData = async (payload, user) => {
           header,
         );
       } else if (proNomorFreeItem === PROMO_B3G1.proNomor) {
-        // Anniversary Buy 3 Get 1 — validasi aturan saja, tanpa tracker/kuota
+        // Anniversary Buy 3 Get 1 — hanya invoice langsung, validasi aturan saja
+        if (header.nomorSo) {
+          throw new Error(
+            "Promo Buy 3 Get 1 hanya berlaku untuk invoice langsung, bukan dari Surat Pesanan.",
+          );
+        }
         await validateB3g1FreeGift(connection, validItems, header.gudang?.kode);
       } else {
         // Grand Opening K12 — tracker + kuota 100 + 1 per customer
