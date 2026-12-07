@@ -245,6 +245,15 @@ const PROMO_KF1 = {
   giftKodes: ["2600045", "2600046", "2600047"],
 };
 
+// [BARU] Mirror dari frontend promoConfig.ts (PROMO_KF1_STICKER). WAJIB disinkronkan manual.
+const PROMO_KF1_STICKER = {
+  proNomor: "PRO-2026-026",
+  cabang: "KF1",
+  namaContains: "KIDDIFY PENDEK",
+  stickerKode: "2500053",
+  stickerUkuran: "A8",
+};
+
 const B3G1_SIZE_ORDER = {
   XS: 1,
   S: 2,
@@ -418,6 +427,61 @@ const validateKf1FreeGift = async (connection, items, cabang, header) => {
   if (Number(stokRows[0]?.stok || 0) < qtyDiInvoice) {
     throw new Error(
       `Stok hadiah Short Pant (${gift.kode} ukuran ${gift.ukuran}) tidak mencukupi.`,
+    );
+  }
+};
+
+/**
+ * Validasi server-side free Sticker DTF A8 (1 pcs per pcs kaos KIDDIFY PENDEK).
+ * Baris sticker = kode 2500053 ukuran A8 harga 0. Tanpa baris itu, tidak ada yang divalidasi.
+ */
+const validateKf1Sticker = async (connection, items, cabang) => {
+  const stickers = items.filter(
+    (i) =>
+      !i.isFreeGift &&
+      String(i.kode || "").trim() === PROMO_KF1_STICKER.stickerKode &&
+      String(i.ukuran || "")
+        .toUpperCase()
+        .trim() === PROMO_KF1_STICKER.stickerUkuran &&
+      Number(i.harga || 0) === 0,
+  );
+  if (stickers.length === 0) return;
+
+  if (cabang !== PROMO_KF1_STICKER.cabang) {
+    throw new Error("Free Sticker DTF A8 hanya berlaku di cabang KF1.");
+  }
+
+  const [promoRows] = await connection.query(
+    `SELECT p.pro_nomor
+       FROM tpromo p
+       JOIN tpromo_cabang c ON c.pc_nomor = p.pro_nomor
+      WHERE p.pro_nomor = ? AND c.pc_cab = ?
+        AND CURDATE() BETWEEN p.pro_tanggal1 AND p.pro_tanggal2
+      LIMIT 1`,
+    [PROMO_KF1_STICKER.proNomor, cabang],
+  );
+  if (promoRows.length === 0) {
+    throw new Error(
+      "Promo Free Sticker DTF A8 tidak aktif untuk cabang/tanggal ini.",
+    );
+  }
+
+  const stickerQty = stickers.reduce(
+    (sum, i) => sum + Number(i.jumlah || 0),
+    0,
+  );
+  const kaosQty = items
+    .filter(
+      (i) =>
+        i.kode &&
+        !i.isFreeGift &&
+        (i.nama || "").toUpperCase().includes(PROMO_KF1_STICKER.namaContains),
+    )
+    .reduce((sum, i) => sum + Number(i.jumlah || 0), 0);
+
+  if (stickerQty > kaosQty) {
+    throw new Error(
+      `Free Sticker A8 melebihi jatah: ${stickerQty} pcs, kaos KIDDIFY PENDEK hanya ${kaosQty} pcs.`,
     );
   }
 };
@@ -2531,6 +2595,9 @@ const saveData = async (payload, user) => {
         }
       }
     }
+
+    // Free Sticker DTF A8 (promo Desember Kiddify) — validasi aturan saja
+    await validateKf1Sticker(connection, validItems, header.gudang?.kode);
 
     // =========================================================================
     //  LOGIC PIUTANG (REVERT TO LEGACY DESKTOP STYLE)
