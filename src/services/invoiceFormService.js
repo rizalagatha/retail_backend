@@ -215,7 +215,7 @@ const FREE_ITEM_PROMO_RULES = {
 // [BARU] Mirror dari frontend promoConfig.ts (PROMO_ANNIVERSARY_B3G1).
 // WAJIB disinkronkan manual kalau berubah.
 const PROMO_B3G1 = {
-  proNomor: "PRO-2026-0XX", // <- isi dari hasil SQL
+  proNomor: "PRO-2026-023",
   cabang: [
     "K01",
     "K02",
