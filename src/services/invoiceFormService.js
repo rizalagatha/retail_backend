@@ -327,10 +327,10 @@ const validateB3g1FreeGift = async (connection, items, cabang) => {
   const sizeOk =
     giftRank === 999 || smallestRank === 999
       ? giftUkuran === smallestUkuran
-      : giftRank === smallestRank;
+      : giftRank <= smallestRank;
   if (!sizeOk) {
     throw new Error(
-      `Ukuran hadiah Buy 3 Get 1 harus ${smallestUkuran} (ukuran terkecil yang dibeli).`,
+      `Ukuran hadiah Buy 3 Get 1 maksimal ${smallestUkuran} (ukuran terkecil yang dibeli), tidak boleh lebih besar.`,
     );
   }
 
