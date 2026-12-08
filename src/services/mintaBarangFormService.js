@@ -70,9 +70,84 @@ const getSudah = async (connection, soNomor, kode, ukuran, excludeMtNomor) => {
   return rows[0].total;
 };
 
+// KPR: mulai tanggal ini permintaan barang wajib menunjuk nomor SO.
+// Samakan dengan KPR_SO_MULAI_BERLAKU di soFormService.js, invoiceFormService.js, SoCreateView.vue
+const KPR_SO_MULAI_BERLAKU = "2026-12-10";
+
+// SO rujukan permintaan barang KPR harus milik cabangnya, aktif (lolos ACC limit), belum close
+const getSoKprUntukMinta = async (db, soNomor, user) => {
+  const [rows] = await db.query(
+    `SELECT so_nomor, so_cus_kode, so_cab, so_aktif, so_close
+       FROM tso_hdr WHERE so_nomor = ?`,
+    [soNomor],
+  );
+  if (rows.length === 0) throw new Error(`SO ${soNomor} tidak ditemukan.`);
+  const so = rows[0];
+  if (so.so_cab !== user.cabang) {
+    throw new Error(`SO ${soNomor} bukan milik cabang ${user.cabang}.`);
+  }
+  if (so.so_aktif !== "Y") {
+    throw new Error(
+      `SO ${soNomor} belum aktif (menunggu ACC limit piutang), belum bisa dibuatkan permintaan barang.`,
+    );
+  }
+  if (Number(so.so_close) !== 0) {
+    throw new Error(`SO ${soNomor} sudah ditutup.`);
+  }
+  return so;
+};
+
+// Barang yang diminta harus ada di SO, total qty minta (semua permintaan untuk SO ini)
+// tidak boleh melebihi qty SO.
+const validasiItemMintaKpr = async (db, soNomor, mtNomor, items) => {
+  const [soRows] = await db.query(
+    `SELECT sod_kode AS kode, sod_ukuran AS ukuran, SUM(sod_jumlah) AS qtyso
+       FROM tso_dtl WHERE sod_so_nomor = ? GROUP BY sod_kode, sod_ukuran`,
+    [soNomor],
+  );
+  const qtySoMap = new Map(
+    soRows.map((r) => [`${r.kode}|${r.ukuran}`, Number(r.qtyso)]),
+  );
+
+  const [sudahRows] = await db.query(
+    `SELECT mtd_kode AS kode, mtd_ukuran AS ukuran, SUM(mtd_jumlah) AS qty
+       FROM tmintabarang_dtl
+       JOIN tmintabarang_hdr ON mt_nomor = mtd_nomor
+      WHERE mt_so = ? AND mt_nomor <> ?
+      GROUP BY mtd_kode, mtd_ukuran`,
+    [soNomor, mtNomor || ""],
+  );
+  const sudahMap = new Map(
+    sudahRows.map((r) => [`${r.kode}|${r.ukuran}`, Number(r.qty)]),
+  );
+
+  const diminta = new Map();
+  for (const it of items) {
+    const key = `${it.kode}|${it.ukuran}`;
+    diminta.set(key, (diminta.get(key) || 0) + (Number(it.jumlah) || 0));
+  }
+
+  for (const [key, qty] of diminta) {
+    const [kode, ukuran] = key.split("|");
+    if (!qtySoMap.has(key)) {
+      throw new Error(
+        `Barang ${kode} ukuran ${ukuran} tidak ada di SO ${soNomor}.`,
+      );
+    }
+    const sisa = qtySoMap.get(key) - (sudahMap.get(key) || 0);
+    if (qty > sisa) {
+      throw new Error(
+        `Barang ${kode} ukuran ${ukuran}: qty minta ${qty} melebihi sisa SO (${Math.max(0, sisa)}).`,
+      );
+    }
+  }
+};
+
 const getSoDetailsForGrid = async (soNomor, user) => {
   const connection = await pool.getConnection();
   try {
+    const isKpr = user.cabang === "KPR";
+    if (isKpr) await getSoKprUntukMinta(connection, soNomor, user);
     const [rows] = await connection.query(
       `
       SELECT 
@@ -141,7 +216,9 @@ const getSoDetailsForGrid = async (soNomor, user) => {
         : null;
 
     const items = rows.map((r) => {
-      const mino = r.stokmax - (r.stok + r.sudahminta + r.sj);
+      const mino = isKpr
+        ? r.qtyso - r.sudahminta
+        : r.stokmax - (r.stok + r.sudahminta + r.sj);
       return {
         ...r,
         mino: mino > 0 ? mino : 0,
@@ -385,6 +462,42 @@ const save = async (data, user) => {
     );
   }
 
+  // [KPR] Permintaan barang wajib menunjuk SO (dasar barang ready di Surat Pesanan)
+  let soKpr = null;
+  if (user.cabang === "KPR") {
+    if (!isNew) {
+      const [lama] = await pool.query(
+        "SELECT mt_so FROM tmintabarang_hdr WHERE mt_nomor = ?",
+        [header.nomor],
+      );
+      if (
+        lama.length > 0 &&
+        lama[0].mt_so &&
+        lama[0].mt_so !== header.soNomor
+      ) {
+        throw new Error(
+          "No. Pesanan tidak boleh diubah atau dikosongkan pada permintaan yang sudah menunjuk SO.",
+        );
+      }
+    }
+    const wajibSo =
+      isNew && format(new Date(), "yyyy-MM-dd") >= KPR_SO_MULAI_BERLAKU;
+    if (header.soNomor || wajibSo) {
+      if (!header.soNomor) {
+        throw new Error(
+          "Gagal Simpan: cabang KPR wajib memilih No. Pesanan (SO).",
+        );
+      }
+      soKpr = await getSoKprUntukMinta(pool, header.soNomor, user);
+      await validasiItemMintaKpr(
+        pool,
+        header.soNomor,
+        isNew ? "" : header.nomor,
+        items.filter((i) => i.kode && (Number(i.jumlah) || 0) > 0),
+      );
+    }
+  }
+
   const connection = await pool.getConnection();
   await connection.beginTransaction();
 
@@ -392,9 +505,11 @@ const save = async (data, user) => {
     let mtNomor = header.nomor;
     let idrec;
 
-    const customerKode = header?.customer?.kode
-      ? String(header.customer.kode)
-      : "";
+    const customerKode = soKpr
+      ? String(soKpr.so_cus_kode)
+      : header?.customer?.kode
+        ? String(header.customer.kode)
+        : "";
 
     if (isNew) {
       // Logika getmaxnomor dari Delphi

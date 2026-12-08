@@ -85,6 +85,7 @@ const authorizationController = {
           "MUTASI_KIRIM",
           "REFUND",
           "PROFORMA",
+          "SO_KPR",
           "OVERDUE_90",
         ];
 

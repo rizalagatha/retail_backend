@@ -99,6 +99,16 @@ const prosesAccProforma = async (nomor, action) => {
   );
 };
 
+// ACC/tolak SO KPR oleh Manager Retail (Haris). ACC mengaktifkan SO; tolak membiarkan SO pasif
+// (pengaju boleh memperbaiki lalu menyimpan ulang = permintaan ACC baru).
+const prosesAccSoKpr = async (nomor, action) => {
+  if (action !== "APPROVE") return;
+  await pool.query(
+    "UPDATE tso_hdr SET so_aktif = 'Y' WHERE so_nomor = ? AND so_aktif = 'N'",
+    [nomor],
+  );
+};
+
 const authPinService = {
   async createRequest(payload) {
     // 1. Destructure Payload
@@ -184,8 +194,8 @@ const authPinService = {
         let managerCodes;
         if (String(jenis).trim() === "REFUND") {
           managerCodes = ["ESTU"]; // Refund hanya ke SPV (Estu)
-        } else if (String(jenis).trim() === "PROFORMA") {
-          managerCodes = ["HARIS"]; // Proforma hanya ke Manager Retail (Haris)
+        } else if (["PROFORMA", "SO_KPR"].includes(String(jenis).trim())) {
+          managerCodes = ["HARIS"]; // Proforma dan SO KPR hanya ke Manager Retail (Haris)
         } else {
           managerCodes = ["DARUL"]; // Darul selalu dikirim
           if (isJenisEstu || isEstuManagerPeriod) {
@@ -279,6 +289,7 @@ const authPinService = {
       "MUTASI_KIRIM",
       "REFUND",
       "PROFORMA",
+      "SO_KPR",
       "OVERDUE_90",
     ];
 
@@ -320,7 +331,7 @@ const authPinService = {
         query += " AND o_jenis = 'TRANSFER_SOP' ";
       } else {
         query +=
-          " AND (o_target IS NULL OR o_target = 'KDC' OR o_target = '' OR o_jenis IN ('PEMINJAMAN_BARANG', 'KLAIM_PETTYCASH', 'SUBMIT_BAP')) AND o_jenis <> 'PROFORMA' ";
+          " AND (o_target IS NULL OR o_target = 'KDC' OR o_target = '' OR o_jenis IN ('PEMINJAMAN_BARANG', 'KLAIM_PETTYCASH', 'SUBMIT_BAP')) AND o_jenis NOT IN ('PROFORMA', 'SO_KPR') ";
       }
     } else {
       query +=
@@ -357,6 +368,7 @@ const authPinService = {
       MUTASI_KIRIM: ["DARUL", "ESTU"],
       REFUND: ["ESTU"],
       PROFORMA: ["HARIS"],
+      SO_KPR: ["HARIS"],
       OVERDUE_90: ["DARUL", "HARIS"],
     };
     const approverSah = aturanApprover[o_jenis];
@@ -412,16 +424,18 @@ const authPinService = {
       }
     }
 
-    // Hook tindak lanjut dokumen (Mutasi Kirim, Refund, Proforma)
+    // Hook tindak lanjut dokumen (Mutasi Kirim, Refund, Proforma, SO KPR)
     if (
       o_transaksi &&
-      ["MUTASI_KIRIM", "REFUND", "PROFORMA"].includes(o_jenis)
+      ["MUTASI_KIRIM", "REFUND", "PROFORMA", "SO_KPR"].includes(o_jenis)
     ) {
       try {
         if (o_jenis === "MUTASI_KIRIM") {
           await prosesAccMutasiKirim(o_transaksi, action, managerUser);
         } else if (o_jenis === "REFUND") {
           await prosesAccRefund(o_transaksi, action);
+        } else if (o_jenis === "SO_KPR") {
+          await prosesAccSoKpr(o_transaksi, action);
         } else {
           await prosesAccProforma(o_transaksi, action);
         }

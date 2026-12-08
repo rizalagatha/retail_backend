@@ -639,6 +639,7 @@ const generateNewInvNumber = async (gudang, tanggal) => {
 const searchSo = async (term, page, itemsPerPage, user) => {
   const offset = (page - 1) * itemsPerPage;
   const searchTerm = `%${term || ""}%`;
+  const isKpr = user.cabang === "KPR";
 
   // Baris barang stok: bukan custom, bukan SD, bukan jasa/file
   const barisStok = `dd.sod_custom = 'N'
@@ -753,14 +754,20 @@ const searchSo = async (term, page, itemsPerPage, user) => {
         WHERE h.so_aktif = "Y" 
           AND h.so_close = 0 
           AND h.so_cab = ?
+          ${isKpr ? `AND h.so_tanggal >= ${pool.escape(KPR_SO_MULAI_BERLAKU)}` : ""}
     `;
 
   // --- FILTER UTAMA (Aturan Bisnis) ---
+  // KPR tidak memakai stok pesanan; syarat "barang sudah siap" hanya untuk toko
+  const syaratSiap = isKpr
+    ? ""
+    : `AND (x.qtyStokSiap > 0                           -- Ada barang stok yang sudah siap
+               OR x.qtyBarangSO - x.qtyBarangInv <= 0)     -- Atau tinggal layanan`;
+
   const baseQuery = `
         FROM (${subQuery}) AS x 
         WHERE x.qtyinv < x.qtyso                           -- Belum sepenuhnya di-invoice
-          AND (x.qtyStokSiap > 0                           -- Ada barang stok yang sudah siap
-               OR x.qtyBarangSO - x.qtyBarangInv <= 0)     -- Atau tidak ada lagi barang yang menunggu (tinggal layanan)
+          ${syaratSiap}
     `;
 
   const searchWhere = `AND (x.Nomor LIKE ? OR x.Customer LIKE ?)`;
@@ -853,6 +860,7 @@ const alokasiBarisSo = async (
   items,
   excludeInv = "",
   lewatiLhk = false,
+  bebasSiap = false,
 ) => {
   const [linkedRows] = await db.query(
     `SELECT d.invd_sod_idrec AS idrec, SUM(d.invd_jumlah) AS qty
@@ -918,6 +926,14 @@ const alokasiBarisSo = async (
     const legacyPakai = Math.min(legacyAvail, Math.max(0, qtySo - linked));
     legacyPool.set(key, legacyAvail - legacyPakai);
     const sisa = Math.max(0, qtySo - linked - legacyPakai);
+    // KPR: qty tagih sebatas sisa SO (tanpa syarat stok pesanan/LHK/scan)
+    if (bebasSiap) {
+      item.isLayanan = layanan;
+      item.qtyso = sisa;
+      item.qtySiap = sisa;
+      item.alasanTidakSiap = "";
+      continue;
+    }
 
     let siap = 0;
     let alasan = "";
@@ -976,8 +992,12 @@ const getSoDetailsForGrid = async (soNomor, user) => {
   let headerParams = [soNomor];
   let itemsParams = [user.cabang, soNomor, soNomor];
 
-  // Logika dari Delphi: jika cabang KPR, query ke Surat Jalan (SJ), bukan SO
-  if (user.cabang === "KPR") {
+  // KPR: nomor SO memakai query SO biasa; nomor SJ (invoice lama) memakai query SJ
+  const refKpr =
+    user.cabang === "KPR" ? await getReferensiKpr(pool, soNomor) : null;
+  const jalurSjKpr = user.cabang === "KPR" && refKpr?.jenis !== "SO";
+
+  if (jalurSjKpr) {
     headerQuery = `
            SELECT 
             h.sj_nomor AS nomorSo, h.sj_tanggal AS tanggal,
@@ -1162,20 +1182,20 @@ FROM tso_dtl d
   headerData.so_pro_nama = headerRows[0].so_pro_nama || "";
 
   const [items] = await pool.query(itemsQuery, itemsParams);
-  const isKpr = user.cabang === "KPR";
+  const isKpr = jalurSjKpr;
 
   // ===== HITUNG SISA & QTY SIAP TAGIH PER BARIS SO =====
   let adaInvoiceAktif = false;
   let diskonTerpakaiRp = 0;
 
   if (!isKpr) {
-    // getSoDetailsForGrid
     ({ adaInvoiceAktif, diskonTerpakaiRp } = await alokasiBarisSo(
       pool,
       soNomor,
       items,
       "",
       CABANG_BEBAS_LHK.includes(user.cabang),
+      user.cabang === "KPR", // KPR (jalur SO): qty tagih = sisa SO
     ));
   }
 
@@ -1599,13 +1619,34 @@ const saveData = async (payload, user) => {
       }
     }
 
+    // KPR: tentukan jalur invoice. Nomor referensi bisa SO atau SJ.
+    // SO bertanggal >= KPR_SO_MULAI_BERLAKU wajib ditagih lewat SO (SJ hanya penerimaan
+    // barang). SJ lama (SO sebelum tanggal itu / tanpa SO) tetap lewat jalur SJ.
+    let kprModeSo = false;
+    if (isNew && header.gudang.kode === "KPR" && header.nomorSo) {
+      const ref = await getReferensiKpr(connection, header.nomorSo);
+      if (!ref) throw new Error(`Referensi ${header.nomorSo} tidak ditemukan.`);
+      if (ref.jenis === "SO") {
+        if (ref.soTanggal < KPR_SO_MULAI_BERLAKU) {
+          throw new Error(
+            `SO ${header.nomorSo} terbit sebelum ${KPR_SO_MULAI_BERLAKU}, tagih lewat SJ.`,
+          );
+        }
+        kprModeSo = true;
+      } else if (ref.soTanggal && ref.soTanggal >= KPR_SO_MULAI_BERLAKU) {
+        throw new Error(
+          `SJ ${header.nomorSo} milik SO bertanggal ${ref.soTanggal}, wajib ditagih lewat nomor SO.`,
+        );
+      }
+    }
+
     // =========================================================
     // INVOICE DARI SO (PARSIAL): VALIDASI & HITUNG ULANG DI SERVER
     // =========================================================
     const isInvoiceDariSo =
       isNew &&
       !!header.nomorSo &&
-      header.gudang.kode !== "KPR" &&
+      (header.gudang.kode !== "KPR" || kprModeSo) &&
       header.gudang.kode !== "KDC" &&
       !(header.isMarketplace === true || header.isMarketplace === "Y");
 
@@ -1615,7 +1656,7 @@ const saveData = async (payload, user) => {
 
       // Kunci SO agar dua invoice parsial tidak lolos bersamaan
       const [soHdrRows] = await connection.query(
-        `SELECT so_disc, so_disc2, so_pro_nomor, so_ppn, so_bkrm, so_close
+        `SELECT so_disc, so_disc2, so_pro_nomor, so_ppn, so_bkrm, so_close, so_aktif, so_cab
            FROM tso_hdr WHERE so_nomor = ? FOR UPDATE`,
         [soNomor],
       );
@@ -1624,6 +1665,14 @@ const saveData = async (payload, user) => {
       const soHdr = soHdrRows[0];
       if (isNew && Number(soHdr.so_close) !== 0) {
         throw new Error(`SO ${soNomor} sudah ditutup.`);
+      }
+      if (kprModeSo && soHdr.so_cab !== "KPR") {
+        throw new Error(`SO ${soNomor} bukan SO cabang KPR.`);
+      }
+      if (kprModeSo && soHdr.so_aktif !== "Y") {
+        throw new Error(
+          `SO ${soNomor} belum aktif (menunggu ACC limit piutang), belum bisa dijadikan invoice.`,
+        );
       }
 
       // Invoice retail tidak boleh diubah setelah terbit
@@ -1658,6 +1707,7 @@ const saveData = async (payload, user) => {
           soLines,
           excludeInv,
           CABANG_BEBAS_LHK.includes(user.cabang),
+          kprModeSo, // KPR: qty tagih = sisa SO
         );
 
       // Packaging (plastik/goodie bag/kardus) ditambah dari modal pembayaran,
@@ -1865,6 +1915,31 @@ const saveData = async (payload, user) => {
     let totalPaymentNonDp = 0;
     let invBayar = 0;
     let kembalianFinal = 0;
+
+    // KPR: ACC Manager untuk invoice piutang diverifikasi server (ACC latar belakang)
+    let kprAuthPiutangNomor = "";
+    if (
+      user.cabang === "KPR" &&
+      isBelumLunas &&
+      !isMarketplace &&
+      !isPotongGaji
+    ) {
+      const approverPiutang = await verifyPiutangAuth(
+        pins?.authPiutang,
+        header.customer.kode,
+        header.nomorSo,
+        grandTotal - totalBayarAsli,
+        user,
+        connection,
+      );
+      if (!approverPiutang) {
+        throw new Error(
+          "Invoice piutang KPR belum mendapat ACC Manager (atau ACC sudah terpakai / nominalnya kurang). Minta ACC dari layar pembayaran, lalu simpan setelah disetujui.",
+        );
+      }
+      payment.pinBelumLunas = approverPiutang; // dipakai log 'BELUM LUNAS' di bawah
+      kprAuthPiutangNomor = String(pins.authPiutang);
+    }
 
     // WAJIBKAN PIN OTORISASI jika belum lunas
     if (
@@ -2380,7 +2455,11 @@ const saveData = async (payload, user) => {
         let invd_mstpesan = 0;
         let invd_mststok = jumlah;
 
-        if (!isKprOrKdc && header.nomorSo && header.nomorSo !== "") {
+        if (
+          (!isKprOrKdc || kprModeSo) &&
+          header.nomorSo &&
+          header.nomorSo !== ""
+        ) {
           const keyPesan = `${item.kode}||${item.ukuran || ""}`;
           const sisaSO =
             (await getSisaStokSO(
@@ -3127,16 +3206,25 @@ const saveData = async (payload, user) => {
         Math.max(grandTotal - invBayar, 0),
       );
       const authLogSql = `
-    INSERT INTO totorisasi 
-    (o_nomor, o_transaksi, o_jenis, o_barcode, o_created, o_pin, o_approver, o_nominal, o_status)
-    VALUES (?, 'INVOICE', 'BELUM LUNAS', '', NOW(), '-', ?, ?, 1);
-  `;
+        INSERT INTO totorisasi 
+          (o_nomor, o_transaksi, o_jenis, o_barcode, o_created, o_pin, o_approver, o_nominal, o_status)
+        VALUES (?, 'INVOICE', 'BELUM LUNAS', '', NOW(), '-', ?, ?, 1);
+      `;
       // [FIX] Suffix .BL agar tidak bentrok dengan diskon
       await connection.query(authLogSql, [
         `${invNomor}.BL`,
         pinBelumLunas,
         kurangBayar,
       ]);
+    }
+
+    // ACC piutang KPR terpakai: tautkan ke nomor invoice (sekali pakai, ada jejak audit)
+    if (kprAuthPiutangNomor) {
+      await connection.query(
+        `UPDATE totorisasi SET o_transaksi = ?
+          WHERE o_nomor = ? AND o_jenis IN ('PIUTANG', 'LIMIT_PIUTANG')`,
+        [invNomor, kprAuthPiutangNomor],
+      );
     }
 
     // =========================================================================
@@ -3163,7 +3251,7 @@ const saveData = async (payload, user) => {
       idrec,
     );
 
-    if (header.nomorSo && header.nomorSo !== "") {
+    if (header.nomorSo && header.nomorSo !== "" && !kprModeSo) {
       // [UPDATE] Catat nomor invoice ke tabel SJ agar otomatis "ter-close"
       const updateSjSql = `
         UPDATE tdc_sj_hdr 
@@ -5420,13 +5508,16 @@ const searchSj = async (filters, user) => {
   const { term, page = 1, itemsPerPage = 15 } = filters;
   const searchTerm = `%${term || ""}%`;
 
-  // 1. Hitung Offset
   const limit = parseInt(itemsPerPage);
   const offset = (parseInt(page) - 1) * limit;
-
-  // 2. Query Data (Gunakan LIMIT dan OFFSET dinamis)
-  // Jika itemsPerPage = -1 (Pilihan 'Semua'), hilangkan LIMIT
   const paginationSql = limit === -1 ? "" : `LIMIT ${limit} OFFSET ${offset}`;
+
+  // KPR: SJ dari SO bertanggal >= KPR_SO_MULAI_BERLAKU hanya penerimaan barang,
+  // penagihannya lewat SO. Yang muncul hanya SJ lama (SO sebelum tanggal itu / tanpa SO).
+  const syaratSoLama =
+    user.cabang === "KPR"
+      ? `AND (sx.so_nomor IS NULL OR sx.so_tanggal < ${pool.escape(KPR_SO_MULAI_BERLAKU)})`
+      : "";
 
   const dataQuery = `
     SELECT 
@@ -5441,39 +5532,32 @@ const searchSj = async (filters, user) => {
     FROM tdc_sj_hdr h
     LEFT JOIN tmintabarang_hdr m ON m.mt_nomor = h.sj_mt_nomor
     LEFT JOIN tcustomer c ON c.cus_kode = m.mt_cus
+    LEFT JOIN tso_hdr sx ON sx.so_nomor = m.mt_so
     WHERE h.sj_kecab = ? 
       AND h.sj_nomor_inv = '' 
+      ${syaratSoLama}
       AND (h.sj_nomor LIKE ? OR c.cus_nama LIKE ?)
     ORDER BY h.sj_tanggal DESC
     ${paginationSql} 
   `;
 
-  // 3. Query Total (Wajib untuk pagination agar Frontend tahu jumlah halaman)
   const countQuery = `
     SELECT COUNT(*) as total
     FROM tdc_sj_hdr h
     LEFT JOIN tmintabarang_hdr m ON m.mt_nomor = h.sj_mt_nomor
     LEFT JOIN tcustomer c ON c.cus_kode = m.mt_cus
+    LEFT JOIN tso_hdr sx ON sx.so_nomor = m.mt_so
     WHERE h.sj_kecab = ? 
       AND h.sj_nomor_inv = ''
+      ${syaratSoLama}
       AND (h.sj_nomor LIKE ? OR c.cus_nama LIKE ?)
   `;
 
-  const [rows] = await pool.query(dataQuery, [
-    user.cabang,
-    searchTerm,
-    searchTerm,
-  ]);
-  const [totalRows] = await pool.query(countQuery, [
-    user.cabang,
-    searchTerm,
-    searchTerm,
-  ]);
+  const params = [user.cabang, searchTerm, searchTerm];
+  const [rows] = await pool.query(dataQuery, params);
+  const [totalRows] = await pool.query(countQuery, params);
 
-  return {
-    items: rows,
-    total: totalRows[0].total,
-  };
+  return { items: rows, total: totalRows[0].total };
 };
 
 /**
@@ -5654,6 +5738,81 @@ const verifyOverdueAuth = async (
     ],
   );
   return rows.length > 0 ? rows[0].o_approver : null;
+};
+
+// =========================================================================
+// KPR: invoice berbasis SO + ACC piutang latar belakang
+// =========================================================================
+// Harus sama dengan KPR_SO_MULAI_BERLAKU di soFormService.js
+const KPR_SO_MULAI_BERLAKU = "2026-12-10";
+
+const ymd = (v) =>
+  v instanceof Date ? format(v, "yyyy-MM-dd") : String(v).slice(0, 10);
+
+// Nomor referensi invoice KPR bisa nomor SO atau nomor SJ (tabel berbeda).
+const getReferensiKpr = async (db, nomor) => {
+  const [soRows] = await db.query(
+    `SELECT so_tanggal FROM tso_hdr WHERE so_nomor = ? LIMIT 1`,
+    [nomor],
+  );
+  if (soRows.length > 0) {
+    return { jenis: "SO", soTanggal: ymd(soRows[0].so_tanggal) };
+  }
+  const [sjRows] = await db.query(
+    `SELECT x.so_tanggal
+       FROM tdc_sj_hdr h
+       LEFT JOIN tmintabarang_hdr m ON m.mt_nomor = h.sj_mt_nomor
+       LEFT JOIN tso_hdr x ON x.so_nomor = m.mt_so
+      WHERE h.sj_nomor = ? LIMIT 1`,
+    [nomor],
+  );
+  if (sjRows.length > 0) {
+    return {
+      jenis: "SJ",
+      soTanggal: sjRows[0].so_tanggal ? ymd(sjRows[0].so_tanggal) : null,
+    };
+  }
+  return null;
+};
+
+const piutangTransaksi = (customerKode, nomorRef) =>
+  `PIUTANG ${customerKode} ${nomorRef || "-"}`;
+
+// ACC piutang KPR: harus disetujui hari ini, oleh requester yang sama, untuk
+// customer + referensi yang sama, dan belum terpakai invoice lain.
+const verifyPiutangAuth = async (
+  authNomor,
+  customerKode,
+  nomorRef,
+  kurangBayar,
+  user,
+  executor = pool,
+) => {
+  if (!authNomor || !customerKode) return null;
+  const [rows] = await executor.query(
+    `SELECT o_approver, o_nominal
+       FROM totorisasi
+      WHERE o_nomor = ?
+        AND o_jenis IN ('PIUTANG', 'LIMIT_PIUTANG')
+        AND o_status = 'Y'
+        AND o_cab = ?
+        AND o_requester = ?
+        AND o_transaksi = ?
+        AND DATE(o_approved_at) = CURDATE()
+      FOR UPDATE`,
+    [
+      String(authNomor),
+      user.cabang,
+      user.kode,
+      piutangTransaksi(customerKode, nomorRef),
+    ],
+  );
+  if (rows.length === 0) return null;
+  // ACC hanya berlaku sampai nominal yang diajukan
+  if (Number(rows[0].o_nominal || 0) + TOLERANSI_TOTAL_RP < kurangBayar) {
+    return null;
+  }
+  return rows[0].o_approver;
 };
 
 /**

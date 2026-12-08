@@ -4,6 +4,99 @@ const { get } = require("../routes/salesCounterRoute");
 const auditService = require("./auditService");
 const { LHK_BORDIR_SQL } = require("./invoiceFormService");
 
+// ===== KPR: SO jadi dasar invoice, wajib cek limit piutang + ACC =====
+const KPR_GUDANG = "KPR";
+// SO KPR bertanggal >= ini memakai alur baru. Geser di sini bila jadwal berubah.
+const KPR_SO_MULAI_BERLAKU = "2026-12-10";
+const KPR_JENIS_AUTH = "SO_KPR";
+
+const isSoKprBerlaku = (gudangKode, tanggal) =>
+  String(gudangKode || "").toUpperCase() === KPR_GUDANG &&
+  String(tanggal || "") >= KPR_SO_MULAI_BERLAKU;
+
+// Hitung ulang di server (jangan percaya footer.grandTotal dari client).
+const hitungGrandTotalSo = (details, header, footer) => {
+  const bruto = details.reduce(
+    (s, it) =>
+      s +
+      (Number(it.jumlah) || 0) *
+        ((Number(it.harga) || 0) - (Number(it.diskonRp) || 0)),
+    0,
+  );
+  const diskonFaktur = Math.min(
+    Math.max(Number(footer.diskonRp) || 0, 0),
+    bruto,
+  );
+  const netto = bruto - diskonFaktur;
+  const ppn = ((Number(header.ppnPersen) || 0) / 100) * netto;
+  return Math.round(netto + ppn + (Number(footer.biayaKirim) || 0));
+};
+
+// Sama dengan getCustomerDebt di invoiceFormService.
+const getPiutangCustomer = async (db, cusKode) => {
+  const [rows] = await db.query(
+    `SELECT IFNULL(SUM(h.ph_nominal - IFNULL(d.total_bayar, 0)), 0) AS totalDebt
+       FROM tpiutang_hdr h
+       LEFT JOIN (
+         SELECT pd_ph_nomor, SUM(pd_kredit) AS total_bayar
+           FROM tpiutang_dtl GROUP BY pd_ph_nomor
+       ) d ON d.pd_ph_nomor = h.ph_nomor
+      WHERE h.ph_cus_kode = ?`,
+    [cusKode],
+  );
+  return Number(rows[0].totalDebt || 0);
+};
+
+// Nilai SO KPR lain milik customer yang masih aktif dan belum ditagih (sisa qty).
+// Tanpa ini, customer bisa membuat banyak SO sekaligus dan limit tidak pernah tersentuh,
+// karena piutang baru terbentuk saat invoice terbit.
+const hitungSoKprTerbuka = async (db, cusKode, kecualiSoNomor) => {
+  const [soRows] = await db.query(
+    `SELECT so_nomor, so_ppn, so_disc FROM tso_hdr
+      WHERE so_cus_kode = ? AND so_cab = ? AND so_aktif = 'Y' AND so_close = 0
+        AND so_tanggal >= ? AND so_nomor <> ?`,
+    [cusKode, KPR_GUDANG, KPR_SO_MULAI_BERLAKU, kecualiSoNomor || ""],
+  );
+  let total = 0;
+  for (const so of soRows) {
+    const [baris] = await db.query(
+      `SELECT sod_idrec, sod_kode, sod_ukuran, sod_jumlah, sod_harga, sod_diskon
+         FROM tso_dtl WHERE sod_so_nomor = ? ORDER BY sod_nourut`,
+      [so.so_nomor],
+    );
+    const ditagih = await hitungQtyDitagihPerBaris(db, so.so_nomor, baris);
+    let brutoPenuh = 0;
+    let brutoSisa = 0;
+    for (const b of baris) {
+      const nilai = Number(b.sod_harga || 0) - Number(b.sod_diskon || 0);
+      const qty = Number(b.sod_jumlah || 0);
+      brutoPenuh += qty * nilai;
+      brutoSisa += Math.max(0, qty - (ditagih.get(b.sod_idrec) || 0)) * nilai;
+    }
+    if (brutoSisa <= 0 || brutoPenuh <= 0) continue;
+    const faktorDiskon =
+      Math.max(0, brutoPenuh - Number(so.so_disc || 0)) / brutoPenuh;
+    total += brutoSisa * faktorDiskon * (1 + Number(so.so_ppn || 0) / 100);
+  }
+  return Math.round(total);
+};
+
+// alasan: null = aman, "TANPA_LIMIT" / "OVER_LIMIT" = wajib ACC.
+const cekLimitKpr = async (db, { cusKode, soNomor, grandTotal }) => {
+  const [cus] = await db.query(
+    "SELECT cus_limit FROM tcustomer WHERE cus_kode = ?",
+    [cusKode],
+  );
+  const limit = Number(cus[0]?.cus_limit || 0);
+  const piutang = await getPiutangCustomer(db, cusKode);
+  const terbuka = await hitungSoKprTerbuka(db, cusKode, soNomor);
+  const pemakaian = piutang + terbuka + grandTotal;
+  let alasan = null;
+  if (limit <= 0) alasan = "TANPA_LIMIT";
+  else if (pemakaian > limit) alasan = "OVER_LIMIT";
+  return { limit, piutang, terbuka, grandTotal, pemakaian, alasan };
+};
+
 /**
  * @description Membuat nomor SO baru (getmaxnomor).
  */
@@ -112,7 +205,53 @@ const save = async (data, user) => {
     // Jika Marketplace -> Selalu 'Y'
     // Jika statusRaw 'AKTIF' -> 'Y'
     // Selain itu -> 'N'
-    const finalAktifStatus = "Y";
+    // --- KPR: tentukan SO aktif atau pasif menunggu ACC ---
+    let finalAktifStatus = "Y";
+    let kprInfo = null;
+    if (isSoKprBerlaku(header.gudang?.kode, header.tanggal)) {
+      let aktifLama = null;
+      let nominalAcc = 0;
+      if (!isNew && header.nomor) {
+        const [lama] = await connection.query(
+          "SELECT so_aktif FROM tso_hdr WHERE so_nomor = ? FOR UPDATE",
+          [header.nomor],
+        );
+        aktifLama = lama[0]?.so_aktif ?? null;
+        const [auths] = await connection.query(
+          `SELECT o_status, o_nominal FROM totorisasi
+            WHERE o_transaksi = ? AND o_jenis = ? ORDER BY o_created DESC`,
+          [header.nomor, KPR_JENIS_AUTH],
+        );
+        if (auths.some((a) => a.o_status === "P")) {
+          throw new Error(
+            `SO ${header.nomor} sedang menunggu ACC dan tidak bisa diubah.`,
+          );
+        }
+        nominalAcc = Number(
+          auths.find((a) => a.o_status === "Y")?.o_nominal || 0,
+        );
+      }
+
+      const grandTotal = hitungGrandTotalSo(details, header, footer);
+      const cek = await cekLimitKpr(connection, {
+        cusKode: header.customer.kode,
+        soNomor: header.nomor || "",
+        grandTotal,
+      });
+
+      // SO yang sudah di-ACC dan nilainya tidak naik tidak perlu ACC ulang
+      const sudahAcc =
+        aktifLama === "Y" && nominalAcc > 0 && grandTotal <= nominalAcc;
+      const perluAcc = !!cek.alasan && !sudahAcc;
+
+      if (perluAcc && modeTambah) {
+        throw new Error(
+          "SO ini sudah punya invoice dan perubahan membuat nilainya melewati limit piutang. Buat SO baru atau kurangi nilai.",
+        );
+      }
+      finalAktifStatus = perluAcc ? "N" : "Y";
+      kprInfo = { ...cek, perluAcc, nominal: grandTotal };
+    }
 
     // --- 2. QUERY HEADER ---
     if (isNew) {
@@ -723,8 +862,11 @@ const save = async (data, user) => {
 
     await connection.commit();
     return {
-      message: `Surat Pesanan ${soNomor} berhasil disimpan.`,
+      message: kprInfo?.perluAcc
+        ? `Surat Pesanan ${soNomor} tersimpan dan menunggu ACC.`
+        : `Surat Pesanan ${soNomor} berhasil disimpan.`,
       nomor: soNomor,
+      kpr: kprInfo,
     };
   } catch (error) {
     await connection.rollback();
@@ -967,6 +1109,15 @@ const getSoForEdit = async (nomor) => {
       return `${yyyy}-${mm}-${dd}`;
     };
 
+    const [accKpr] = await pool.query(
+      `SELECT o_status, o_approver FROM totorisasi
+        WHERE o_transaksi = ? AND o_jenis = 'SO_KPR' ORDER BY o_created DESC LIMIT 1`,
+      [firstRow.so_nomor],
+    );
+    const statusAccKpr = accKpr[0]
+      ? { P: "MENUNGGU", Y: "ACC", N: "DITOLAK" }[accKpr[0].o_status] || null
+      : null;
+
     const headerData = {
       nomor: firstRow.so_nomor,
       tanggal: formatDate(firstRow.so_tanggal),
@@ -993,7 +1144,9 @@ const getSoForEdit = async (nomor) => {
       top: Number(firstRow.so_top || 0),
       ppnPersen: Number(firstRow.so_ppn || 0),
       statusSo: firstRow.so_aktif === "Y" ? "AKTIF" : "PASIF",
-      canEdit: !isInvoiced,
+      statusAccKpr,
+      approverKpr: accKpr[0]?.o_approver || null,
+      canEdit: !isInvoiced && statusAccKpr !== "MENUNGGU",
       hanyaTambah: isInvoiced && Number(firstRow.so_close || 0) === 0,
       masihAdaSisaTagih,
       so_is_marketplace: firstRow.so_is_marketplace === "Y",

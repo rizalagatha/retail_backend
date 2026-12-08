@@ -755,12 +755,24 @@ const activateSoIfDpEnough = async (connection, nomorSo, shNomor, user) => {
 
   // 3. Ambil status SO saat ini
   const [soRows] = await connection.query(
-    `SELECT so_aktif FROM tso_hdr WHERE so_nomor = ? LIMIT 1`,
+    `SELECT so_aktif, so_cab FROM tso_hdr WHERE so_nomor = ? LIMIT 1`,
     [nomorSo],
   );
   if (soRows.length === 0) return;
 
   const currentStatus = soRows[0].so_aktif;
+
+  // SO KPR yang pasif karena menunggu/ditolak ACC limit piutang tidak boleh aktif lewat DP.
+  // Hanya ACC Manager (otorisasi SO_KPR berstatus Y) yang boleh mengaktifkannya.
+  if (currentStatus !== "Y" && soRows[0].so_cab === "KPR") {
+    const [kprAuth] = await connection.query(
+      `SELECT o_status FROM totorisasi
+        WHERE o_transaksi = ? AND o_jenis = 'SO_KPR'
+        ORDER BY o_created DESC LIMIT 1`,
+      [nomorSo],
+    );
+    if (kprAuth.length === 0 || kprAuth[0].o_status !== "Y") return;
+  }
 
   // 4. Jika total DP memenuhi dan SO masih belum aktif → aktifkan
   if (totalDp >= minimalDp && currentStatus !== "Y") {

@@ -960,7 +960,35 @@ const findImageFile = (nomor) => {
 };
 
 /**
- * Lookup daftar SO yang sudah DP, untuk dipilih di halaman SO DTF.
+ * Syarat SO boleh dipilih di SO DTF (dipakai query data DAN hitung total, jaga tetap satu):
+ * 1. belum punya invoice aktif, ATAU
+ * 2. masih punya baris custom yang belum terhubung ke SD, ATAU
+ * 3. invoice masih parsial (qty yang sudah ditagih < qty SO)
+ */
+const SO_BOLEH_DIPAKAI_DTF_SQL = `
+  (
+    NOT EXISTS (
+      SELECT 1 FROM tinv_hdr iv
+      WHERE iv.inv_nomor_so = h.so_nomor AND iv.inv_sts_pro = 0
+    )
+    OR EXISTS (
+      SELECT 1 FROM tso_dtl dk
+      WHERE dk.sod_so_nomor = h.so_nomor AND dk.sod_custom = 'Y'
+        AND IFNULL(dk.sod_sd_nomor, '') = ''
+    )
+    OR IFNULL((
+      SELECT SUM(di.invd_jumlah)
+      FROM tinv_hdr hi
+      JOIN tinv_dtl di ON di.invd_inv_nomor = hi.inv_nomor
+      WHERE hi.inv_sts_pro = 0 AND hi.inv_nomor_so = h.so_nomor
+    ), 0) < IFNULL((
+      SELECT SUM(ds.sod_jumlah) FROM tso_dtl ds WHERE ds.sod_so_nomor = h.so_nomor
+    ), 0)
+  )
+`;
+
+/**
+ * Lookup daftar SO untuk dipilih di halaman SO DTF.
  */
 const searchSoForDtf = async (term, cabang, page, itemsPerPage) => {
   const offset = (page - 1) * itemsPerPage;
@@ -988,18 +1016,7 @@ const searchSoForDtf = async (term, cabang, page, itemsPerPage) => {
 
     WHERE h.so_cab = ?
       AND (h.so_nomor LIKE ? OR c.cus_nama LIKE ?)
-      -- [BARU] Sembunyikan SO yang sudah jadi Invoice (belum dibatalkan)
-      AND (
-        NOT EXISTS (
-          SELECT 1 FROM tinv_hdr iv 
-          WHERE iv.inv_nomor_so = h.so_nomor AND iv.inv_sts_pro = 0
-        )
-        OR EXISTS (
-          SELECT 1 FROM tso_dtl dk
-          WHERE dk.sod_so_nomor = h.so_nomor AND dk.sod_custom = 'Y'
-            AND IFNULL(dk.sod_sd_nomor, '') = ''
-        )
-      )
+      AND ${SO_BOLEH_DIPAKAI_DTF_SQL}
 
     GROUP BY h.so_nomor
     ORDER BY h.so_tanggal DESC
@@ -1015,17 +1032,7 @@ const searchSoForDtf = async (term, cabang, page, itemsPerPage) => {
       LEFT JOIN tsetor_hdr s ON s.sh_so_nomor = h.so_nomor
       WHERE h.so_cab = ?
         AND (h.so_nomor LIKE ? OR c.cus_nama LIKE ?)
-        AND (
-          NOT EXISTS (
-            SELECT 1 FROM tinv_hdr iv
-            WHERE iv.inv_nomor_so = h.so_nomor AND iv.inv_sts_pro = 0
-          )
-          OR EXISTS (
-            SELECT 1 FROM tso_dtl dk
-            WHERE dk.sod_so_nomor = h.so_nomor AND dk.sod_custom = 'Y'
-              AND IFNULL(dk.sod_sd_nomor, '') = ''
-          )
-        )
+        AND ${SO_BOLEH_DIPAKAI_DTF_SQL}
       GROUP BY h.so_nomor
     ) x
   `;

@@ -328,21 +328,26 @@ const isCustomProductionType = async (phNomor) => {
   );
 };
 
+const KODE_CABANG_KPR = "KPR";
+
 /**
- * Cek 3 syarat sebelum tombol "Generate SO" boleh muncul/dipakai:
+ * Cek syarat sebelum tombol "Generate SO" boleh muncul/dipakai:
  * 1. Status ACC_FINANCE
  * 2. Item PH ini sudah ditarik ke SO Kaosan (tso_dtl.sod_ph_nomor)
- * 3. Total DP yang nempel di SO Kaosan itu >= ketentuan minimal
+ * 3. Non-KPR: total DP di SO Kaosan >= ketentuan minimal
  *    (30% untuk Polos, 50% untuk Bordir/DTF/Sablon Manual)
+ *    KPR: tanpa cek DP (bayar lewat piutang); gantinya minimal satu SO Kaosan
+ *    terkait harus sudah aktif, artinya sudah lolos ACC limit piutang
  */
 const checkSoEligibility = async (phNomor) => {
   const [phRows] = await pool.query(
-    "SELECT ph_status, ph_diskon FROM tpengajuanharga WHERE ph_nomor = ?",
+    "SELECT ph_status, ph_diskon, ph_cab FROM tpengajuanharga WHERE ph_nomor = ?",
     [phNomor],
   );
   if (phRows.length === 0) throw new Error("Pengajuan harga tidak ditemukan.");
   const ph = phRows[0];
 
+  const isKpr = ph.ph_cab === KODE_CABANG_KPR;
   const isAccFinance = ph.ph_status === "ACC_FINANCE";
 
   const [totalRows] = await pool.query(
@@ -370,7 +375,7 @@ const checkSoEligibility = async (phNomor) => {
     : MINIMAL_DP_PERSEN_POLOS;
 
   const [soRows] = await pool.query(
-    `SELECT DISTINCT h.so_nomor
+    `SELECT DISTINCT h.so_nomor, h.so_aktif
      FROM tso_dtl d
      JOIN tso_hdr h ON h.so_nomor = d.sod_so_nomor
      WHERE d.sod_ph_nomor = ?`,
@@ -378,8 +383,12 @@ const checkSoEligibility = async (phNomor) => {
   );
   const isMasukSuratPesanan = soRows.length > 0;
 
+  // KPR: SO Kaosan pasif = masih menunggu ACC limit piutang (atau ditolak)
+  const isSoKprAktif = !isKpr || soRows.some((r) => r.so_aktif === "Y");
+
+  // KPR tidak ada DP: seluruh pengecekan DP dilewati
   let totalDp = 0;
-  if (isMasukSuratPesanan) {
+  if (isMasukSuratPesanan && !isKpr) {
     const soNomors = soRows.map((r) => r.so_nomor);
     const placeholders = soNomors.map(() => "?").join(",");
     const [dpRows] = await pool.query(
@@ -391,23 +400,38 @@ const checkSoEligibility = async (phNomor) => {
     totalDp = Number(dpRows[0].totalDp || 0);
   }
 
-  const minimalDpNominal = Math.ceil((minimalDpPersen / 100) * totalHargaPh);
-  const isDpNominalTerpenuhi = totalHargaPh > 0 && totalDp >= minimalDpNominal;
+  const minimalDpNominal = isKpr
+    ? 0
+    : Math.ceil((minimalDpPersen / 100) * totalHargaPh);
+  const isDpNominalTerpenuhi =
+    isKpr || (totalHargaPh > 0 && totalDp >= minimalDpNominal);
 
-  // [BARU] Cek otorisasi "SO Tanpa DP" — SO khusus (customer khusus/case
-  // khusus) yang sudah di-ACC manager di form SO Kaosan boleh lolos syarat
-  // DP walau nominal DP fisiknya belum mencukupi.
-  const noDpAuth = await checkNoDpAuthorization(soRows.map((r) => r.so_nomor));
+  // Otorisasi "SO Tanpa DP" (customer khusus/case khusus) hanya relevan non-KPR
+  const noDpAuth = isKpr
+    ? { hasAuth: false, approver: null, soNomor: null }
+    : await checkNoDpAuthorization(soRows.map((r) => r.so_nomor));
   const isDpTerpenuhi = isDpNominalTerpenuhi || noDpAuth.hasAuth;
 
+  const alasan = [];
+  if (!isAccFinance) alasan.push("status belum Acc Finance");
+  if (!isMasukSuratPesanan) alasan.push("belum masuk Surat Pesanan");
+  if (isMasukSuratPesanan && !isSoKprAktif) {
+    alasan.push("Surat Pesanan KPR belum aktif (menunggu ACC limit piutang)");
+  }
+  if (!isDpTerpenuhi) alasan.push("minimal DP belum terpenuhi");
+
   return {
-    eligible: isAccFinance && isMasukSuratPesanan && isDpTerpenuhi,
+    eligible:
+      isAccFinance && isMasukSuratPesanan && isSoKprAktif && isDpTerpenuhi,
+    alasan,
     checks: {
       isAccFinance,
       isMasukSuratPesanan,
       isDpTerpenuhi,
       isDpNominalTerpenuhi,
       isDpViaOtorisasi: noDpAuth.hasAuth,
+      isKpr,
+      isSoKprAktif,
     },
     isCustomProduction,
     totalHargaPh,
@@ -542,7 +566,7 @@ const generateSalesOrder = async (phNomor, payload, user) => {
     const eligibility = await checkSoEligibility(phNomor);
     if (!eligibility.eligible) {
       throw new Error(
-        "Pengajuan Harga belum memenuhi syarat untuk generate SO (cek status Acc Finance, Surat Pesanan, dan minimal DP).",
+        `Pengajuan Harga belum memenuhi syarat untuk generate SO: ${eligibility.alasan.join("; ")}.`,
       );
     }
 
