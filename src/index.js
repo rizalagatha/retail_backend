@@ -160,6 +160,7 @@ const laporanMutasiStokRoutes = require("./routes/laporanMutasiStokRoutes");
 const laporanKartuStokRoutes = require("./routes/laporanKartuStokRoutes");
 const laporanListOtorisasiRoutes = require("./routes/laporanListOtorisasiRoutes");
 const laporanInvoiceRoutes = require("./routes/laporanInvoiceRoutes");
+const laporanPenjualanJasaRoutes = require("./routes/laporanPenjualanJasaRoutes");
 const potonganRoutes = require("./routes/potonganRoutes");
 const potonganFormRoutes = require("./routes/potonganFormRoutes");
 const refundRoutes = require("./routes/refundRoutes");
@@ -591,6 +592,11 @@ app.use("/api/proforma-form", clientCertAuth, proformaFormRoutes);
 app.use("/api/laporan-stok", clientCertAuth, laporanStokRoutes);
 app.use("/api/laporan-mutasi-stok", clientCertAuth, laporanMutasiStokRoutes);
 app.use("/api/laporan-invoice", clientCertAuth, laporanInvoiceRoutes);
+app.use(
+  "/api/laporan-penjualan-jasa",
+  clientCertAuth,
+  laporanPenjualanJasaRoutes,
+);
 app.use("/api/laporan-kartu-stok", clientCertAuth, laporanKartuStokRoutes);
 app.use("/api/laporan-stok-bahan", clientCertAuth, laporanStokBahanRoutes);
 app.use(
