@@ -53,6 +53,18 @@ const errorForbidden = (message) => {
 // Status yang masih boleh diubah toko. Asumsi: REJECTED boleh diperbaiki lalu diajukan ulang.
 const STATUS_BISA_DIUBAH = ["DRAFT", "REJECTED"];
 
+// Harus sama dengan kategoriOptions di PettyCashCreateView.vue
+const KATEGORI_VALID = [
+  "BIAYA POS DAN PENGIRIMAN",
+  "BIAYA JAMUAN TAMU",
+  "BIAYA PERLENGKAPAN KANTOR/TOKO",
+  "BIAYA PERJALANAN DINAS",
+  "BIAYA PERBAIKAN DAN PERAWATAN",
+  "BIAYA SOSIAL KEMASYARAKATAN",
+  "BIAYA KEBERSIHAN DAN RUMAH TANGGA",
+  "BIAYA KONSUMSI KANTOR/PANTRY",
+];
+
 const isKategoriPengiriman = (kategori) =>
   String(kategori || "")
     .toUpperCase()
@@ -72,14 +84,19 @@ const assertAksesDokumen = async (nomor, user) => {
   }
 };
 
-// Baris kategori Pengiriman wajib mereferensikan invoice atau mutasi kirim
-// milik cabang user. Dicek sebelum ada yang ditulis ke DB / dipindah file.
+// Validasi per baris: kategori wajib sah, dan baris kategori Pengiriman wajib
+// mereferensikan invoice atau mutasi kirim milik cabang user.
+// Dicek sebelum ada yang ditulis ke DB / dipindah file.
 const validateReferensiPengiriman = async (conn, details, cabang) => {
   for (let i = 0; i < details.length; i++) {
     const item = details[i];
+    const baris = i + 1;
+
+    if (!KATEGORI_VALID.includes(item.kategori)) {
+      throw new Error(`Baris ${baris}: kategori biaya wajib dipilih.`);
+    }
     if (!isKategoriPengiriman(item.kategori)) continue;
 
-    const baris = i + 1;
     const nomorRef = String(item.refNomor || "").trim();
     if (!item.refJenis || !nomorRef) {
       throw new Error(
