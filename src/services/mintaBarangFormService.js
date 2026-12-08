@@ -793,16 +793,14 @@ const generateAutomasiMintaBarang = async (user, options = {}) => {
   // ignoreSchedule: lewati cek jadwal kirim H-1 (hanya berlaku bila onlyCabang diisi)
   const { onlyCabang = null, ignoreSchedule = false } = options;
 
-  const connection = await pool.getConnection();
+  let connection = null;
   try {
-    await connection.beginTransaction();
-
     const today = format(new Date(), "yyyy-MM-dd");
 
     // =========================================================================
     // 1. CEK DUPLIKASI HARIAN (per cabang bila onlyCabang diisi)
     // =========================================================================
-    const [cekGenerate] = await connection.query(
+    const [cekGenerate] = await pool.query(
       `SELECT 1 FROM tmintabarang_hdr
        WHERE DATE(date_create) = ? AND mt_otomatis = 'Y'
        ${onlyCabang ? "AND mt_cab = ?" : ""}
@@ -842,7 +840,7 @@ const generateAutomasiMintaBarang = async (user, options = {}) => {
       activeCabangs = [onlyCabang];
     } else {
       // Cek cabang mana saja yang jadwal kirimannya jatuh pada hari esok
-      const [scheduledStores] = await connection.query(
+      const [scheduledStores] = await pool.query(
         `
         SELECT cabang_kode 
         FROM tmaster_jadwal_rutin 
@@ -858,7 +856,6 @@ const generateAutomasiMintaBarang = async (user, options = {}) => {
 
       // Jika besok tidak ada jadwal kirim untuk cabang manapun, stop proses disini
       if (activeCabangs.length === 0) {
-        await connection.rollback();
         return {
           message: `Hari ini tidak ada antrean. Besok (${tomorrowDayName}) tidak ada jadwal pengiriman untuk ${
             onlyCabang ? `cabang ${onlyCabang}` : "cabang manapun"
@@ -868,6 +865,68 @@ const generateAutomasiMintaBarang = async (user, options = {}) => {
         };
       }
     }
+
+    // =========================================================================
+    // G.5 FETCH TOP 10 SIZE PARETO PER CABANG (30 hari terakhir, kategori REGULER)
+    // Ranking dilakukan di level (kode+ukuran), BUKAN level kode — karena DC
+    // menyiapkan barang per size. limit di query di-set besar (bukan 10) supaya
+    // semua barang REGULER yang terjual dalam periode ini terambil dulu, baru
+    // di-flatten per size dan di-ranking ulang di JS.
+    // Kategori dikunci 'REGULER' — supaya qty besar dari pesanan custom
+    // customer (PESANAN/Custom/Stok non-reguler) tidak mengacaukan ranking
+    // barang yang benar-benar laku reguler di toko.
+    // =========================================================================
+    const paretoEndDate = today;
+    const paretoStartDateObj = new Date();
+    paretoStartDateObj.setDate(paretoStartDateObj.getDate() - 30);
+    const paretoStartDate = format(paretoStartDateObj, "yyyy-MM-dd");
+
+    const SIZE_COLUMNS = [
+      "XS",
+      "S",
+      "M",
+      "L",
+      "XL",
+      "2XL",
+      "3XL",
+      "4XL",
+      "5XL",
+      "ALLSIZE",
+      "OVERSIZE",
+      "JUMBO",
+    ];
+
+    const paretoSetByCabang = {};
+    for (const cab of activeCabangs) {
+      const paretoRows = await paretoService.getList({
+        startDate: paretoStartDate,
+        endDate: paretoEndDate,
+        cabang: cab,
+        kategori: "REGULER",
+        limit: 9999,
+        search: "",
+        isExport: false,
+      });
+
+      const sizeEntries = [];
+      paretoRows.forEach((row) => {
+        SIZE_COLUMNS.forEach((col) => {
+          const qty = Number(row[col]) || 0;
+          if (qty > 0) {
+            sizeEntries.push({ kode: row.KODE, ukuran: col, qty });
+          }
+        });
+      });
+      sizeEntries.sort((a, b) => b.qty - a.qty);
+      const top10Sizes = sizeEntries.slice(0, 100);
+
+      paretoSetByCabang[cab] = new Set(
+        top10Sizes.map((e) => `${e.kode}|${e.ukuran}`),
+      );
+    }
+
+    connection = await pool.getConnection();
+    await connection.beginTransaction();
 
     // =========================================================================
     // 2.5 AUTO-CLOSE PERMINTAAN OTOMATIS LAMA YANG BELUM DIPROSES DC
@@ -1041,65 +1100,6 @@ const generateAutomasiMintaBarang = async (user, options = {}) => {
       WHERE mst_aktif = 'Y' AND mst_cab = 'KDC'
       GROUP BY mst_brg_kode, mst_ukuran
     `);
-
-    // =========================================================================
-    // G.5 FETCH TOP 10 SIZE PARETO PER CABANG (30 hari terakhir, kategori REGULER)
-    // Ranking dilakukan di level (kode+ukuran), BUKAN level kode — karena DC
-    // menyiapkan barang per size. limit di query di-set besar (bukan 10) supaya
-    // semua barang REGULER yang terjual dalam periode ini terambil dulu, baru
-    // di-flatten per size dan di-ranking ulang di JS.
-    // Kategori dikunci 'REGULER' — supaya qty besar dari pesanan custom
-    // customer (PESANAN/Custom/Stok non-reguler) tidak mengacaukan ranking
-    // barang yang benar-benar laku reguler di toko.
-    // =========================================================================
-    const paretoEndDate = today;
-    const paretoStartDateObj = new Date();
-    paretoStartDateObj.setDate(paretoStartDateObj.getDate() - 30);
-    const paretoStartDate = format(paretoStartDateObj, "yyyy-MM-dd");
-
-    const SIZE_COLUMNS = [
-      "XS",
-      "S",
-      "M",
-      "L",
-      "XL",
-      "2XL",
-      "3XL",
-      "4XL",
-      "5XL",
-      "ALLSIZE",
-      "OVERSIZE",
-      "JUMBO",
-    ];
-
-    const paretoSetByCabang = {};
-    for (const cab of activeCabangs) {
-      const paretoRows = await paretoService.getList({
-        startDate: paretoStartDate,
-        endDate: paretoEndDate,
-        cabang: cab,
-        kategori: "REGULER",
-        limit: 9999,
-        search: "",
-        isExport: false,
-      });
-
-      const sizeEntries = [];
-      paretoRows.forEach((row) => {
-        SIZE_COLUMNS.forEach((col) => {
-          const qty = Number(row[col]) || 0;
-          if (qty > 0) {
-            sizeEntries.push({ kode: row.KODE, ukuran: col, qty });
-          }
-        });
-      });
-      sizeEntries.sort((a, b) => b.qty - a.qty);
-      const top10Sizes = sizeEntries.slice(0, 100);
-
-      paretoSetByCabang[cab] = new Set(
-        top10Sizes.map((e) => `${e.kode}|${e.ukuran}`),
-      );
-    }
 
     // G. Ambil Jenis Kain per Kode Barang
     const [jenisKainData] = await connection.query(`
@@ -1427,10 +1427,19 @@ const generateAutomasiMintaBarang = async (user, options = {}) => {
       jalur_kuning_items: 0,
     };
   } catch (error) {
-    await connection.rollback();
+    if (connection) {
+      try {
+        await connection.rollback();
+      } catch (rollbackError) {
+        console.error(
+          "[CRON] Rollback gagal (koneksi sudah putus):",
+          rollbackError.message,
+        );
+      }
+    }
     throw error;
   } finally {
-    connection.release();
+    if (connection) connection.release();
   }
 };
 
