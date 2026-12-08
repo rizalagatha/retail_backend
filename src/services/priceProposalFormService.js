@@ -766,6 +766,89 @@ const generateNewDraftKode = async (connection, prefix) => {
 };
 
 /**
+ * [BARU] Cari barang REGULER aktif dengan kombinasi 5 field yang persis sama.
+ * Dipakai supaya Pengajuan Harga yang kombinasinya sudah ada di master reguler
+ * memakai kode reguler itu, bukan kode PESANAN baru.
+ */
+const findRegularKode = async (
+  connection,
+  { jeniskaos, tipe, lengan, jenisKain, warna },
+) => {
+  const [rows] = await connection.query(
+    `SELECT brg_kode FROM tbarangdc
+     WHERE brg_ktgp = 'REGULER' AND brg_aktif = 0
+       AND brg_jeniskaos = ? AND brg_tipe = ? AND brg_lengan = ?
+       AND brg_jeniskain = ? AND brg_warna = ?
+     ORDER BY brg_kode
+     LIMIT 1`,
+    [jeniskaos, tipe, lengan, jenisKain, warna],
+  );
+  return rows[0]?.brg_kode || null;
+};
+
+/**
+ * [BARU] Untuk kode reguler yang dipakai ulang: tambahkan HANYA varian ukuran
+ * yang diminta PH tapi belum ada di tbarangdc_dtl. Varian yang sudah ada tidak
+ * disentuh. Barcode menyambung dari prefix barcode existing.
+ */
+const tambahVarianUkuranReguler = async (
+  connection,
+  { kode, bcdId, phNomor },
+) => {
+  const [sizeRows] = await connection.query(
+    `SELECT phs_size AS size, MAX(phs_harga) AS harga
+     FROM tpengajuanharga_size
+     WHERE phs_nomor = ?
+     GROUP BY phs_size`,
+    [phNomor],
+  );
+
+  const sizeOrderMap = await getSizeOrderMap(connection);
+  const sortedSizes = [...sizeRows].sort(
+    (a, b) =>
+      sizeOrderIndexFromMap(sizeOrderMap, a.size) -
+      sizeOrderIndexFromMap(sizeOrderMap, b.size),
+  );
+
+  const [barcodeRows] = await connection.query(
+    `SELECT brgd_barcode FROM tbarangdc_dtl
+     WHERE brgd_kode = ? AND brgd_barcode IS NOT NULL AND brgd_barcode <> ''
+     LIMIT 1`,
+    [kode],
+  );
+
+  let barcodePrefix;
+  if (barcodeRows.length > 0) {
+    const sample = barcodeRows[0].brgd_barcode;
+    barcodePrefix =
+      sample.length > 2 ? sample.substring(0, sample.length - 2) : sample;
+  } else {
+    const yearYY = new Date().getFullYear().toString().substring(2);
+    barcodePrefix = `${yearYY}${String(bcdId || 0).padStart(4, "0")}`;
+  }
+
+  for (const { size, harga } of sortedSizes) {
+    const [ada] = await connection.query(
+      "SELECT 1 FROM tbarangdc_dtl WHERE brgd_kode = ? AND brgd_ukuran = ? LIMIT 1",
+      [kode, size],
+    );
+    if (ada.length > 0) continue;
+
+    const sizeKode = sizeOrderIndexFromMap(sizeOrderMap, size);
+    const seqStr = (sizeKode === Number.MAX_SAFE_INTEGER ? 99 : sizeKode)
+      .toString()
+      .padStart(2, "0");
+
+    await connection.query(
+      `INSERT INTO tbarangdc_dtl
+        (brgd_kode, brgd_barcode, brgd_ukuran, brgd_hpp, brgd_harga, brgd_min, brgd_max, brgd_mindc, brgd_maxdc)
+       VALUES (?, ?, ?, 0, ?, 0, 0, 0, 0)`,
+      [kode, `${barcodePrefix}${seqStr}`, size, Number(harga) || 0],
+    );
+  }
+};
+
+/**
  * [BARU] Untuk mode Stok: generate kode barang dengan derivasi yang SAMA
  * persis kayak Custom (jeniskaos+tipe+lengan+jeniskain+warna), TAPI:
  * - Kalau kombinasi exact sudah ada di tbarangdc, REUSE kode itu (bukan bikin baru)
@@ -888,11 +971,32 @@ const finalizeBarangDraft = async (connection, phNomor, user, { newKtgp }) => {
   if (draftRows.length === 0) return null;
   const draft = draftRows[0];
 
-  // [UBAH] SELALU insert kode baru — TIDAK reuse kode barang existing
-  // meskipun kombinasi jeniskaos/tipe/lengan/jeniskain/warna identik.
-  // Alasan: tbarangdc_dtl.brgd_ph_nomor harus link 1:1 ke PH masing-masing,
-  // jadi tiap PH wajib punya kode barang sendiri di tbarangdc.
   const finalKode = draft.pbd_kode_barang_draft;
+
+  // [UBAH] Kalau kode draft adalah barang REGULER yang sudah ada di tbarangdc
+  // (kombinasi sama, ditentukan saat saveProposal), JANGAN insert barang baru:
+  // cukup tambahkan varian ukuran yang belum ada, lalu tandai draft FINAL.
+  // Selain itu tetap SELALU insert kode PESANAN baru seperti sebelumnya.
+  const [kodeRegularRows] = await connection.query(
+    "SELECT brg_kode, brg_bcdid FROM tbarangdc WHERE brg_kode = ? AND brg_ktgp = 'REGULER' LIMIT 1 FOR UPDATE",
+    [finalKode],
+  );
+  if (kodeRegularRows.length > 0) {
+    await tambahVarianUkuranReguler(connection, {
+      kode: finalKode,
+      bcdId: kodeRegularRows[0].brg_bcdid,
+      phNomor,
+    });
+    await connection.query(
+      "UPDATE tpengajuanharga_barang_draft SET pbd_status = 'FINAL', pbd_finalized_kode = ? WHERE pbd_id = ?",
+      [finalKode, draft.pbd_id],
+    );
+    await connection.query(
+      "UPDATE tpengajuanharga SET ph_kode_barang_draft = ? WHERE ph_nomor = ?",
+      [finalKode, phNomor],
+    );
+    return finalKode;
+  }
   const year = new Date().getFullYear().toString();
   const [bcdRows] = await connection.query(
     'SELECT IFNULL(MAX(brg_bcdid), 0) + 1 AS next_id FROM tbarangdc WHERE DATE_FORMAT(date_create, "%Y") = ? FOR UPDATE',
@@ -1445,7 +1549,16 @@ const saveProposal = async (data) => {
         kodeBarangDraft = activeDraftRow.pbd_kode_barang_draft;
         kodeBarangDeskripsi = activeDraftRow.pbd_deskripsi;
       } else {
-        kodeBarangDraft = await generateNewDraftKode(connection, prefix);
+        // [BARU] Kombinasi sama dengan barang REGULER yang sudah ada → pakai kode reguler
+        const kodeRegular = await findRegularKode(connection, {
+          jeniskaos: genJenisKaos,
+          tipe: genTipe,
+          lengan: genLengan,
+          jenisKain: genJenisKain,
+          warna: genWarna,
+        });
+        kodeBarangDraft =
+          kodeRegular || (await generateNewDraftKode(connection, prefix));
         kodeBarangDeskripsi = deskripsi;
 
         // [FIX] Tandai draft LAMA sebagai basi — ini yang sebelumnya HILANG di
