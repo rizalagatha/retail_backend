@@ -361,11 +361,17 @@ const validateB3g1FreeGift = async (connection, items, cabang) => {
  * Validasi server-side promo Kiddify KF1 (belanja min 100k free 1 Short Pant).
  * Tanpa tracker/kuota. Dipanggil dalam transaction saveData.
  */
-const validateKf1FreeGift = async (connection, items, cabang, header) => {
+const validateKf1FreeGift = async (
+  connection,
+  items,
+  cabang,
+  header,
+  opsi = {},
+) => {
   const gifts = items.filter((i) => i.isFreeGift);
   if (gifts.length !== 1 || Number(gifts[0].jumlah) !== 1) {
     throw new Error(
-      "Promo Free Short Pant hanya boleh 1 pcs hadiah per invoice.",
+      "Promo Free Short Pant hanya boleh 1 pcs hadiah per transaksi.",
     );
   }
 
@@ -373,19 +379,23 @@ const validateKf1FreeGift = async (connection, items, cabang, header) => {
     throw new Error("Promo Free Short Pant hanya berlaku di cabang KF1.");
   }
 
-  const [promoRows] = await connection.query(
-    `SELECT p.pro_nomor
-       FROM tpromo p
-       JOIN tpromo_cabang c ON c.pc_nomor = p.pro_nomor
-      WHERE p.pro_nomor = ? AND c.pc_cab = ?
-        AND CURDATE() BETWEEN p.pro_tanggal1 AND p.pro_tanggal2
-      LIMIT 1`,
-    [PROMO_KF1.proNomor, cabang],
-  );
-  if (promoRows.length === 0) {
-    throw new Error(
-      "Promo Free Short Pant tidak aktif untuk cabang/tanggal ini.",
+  // Hadiah yang sudah tercatat di SO tidak perlu dicek ulang masa promo dan stoknya
+  // (SO lama tetap bisa diedit setelah promo berakhir; stok sudah dipesan)
+  if (!opsi.hadiahSudahTercatat) {
+    const [promoRows] = await connection.query(
+      `SELECT p.pro_nomor
+         FROM tpromo p
+         JOIN tpromo_cabang c ON c.pc_nomor = p.pro_nomor
+        WHERE p.pro_nomor = ? AND c.pc_cab = ?
+          AND CURDATE() BETWEEN p.pro_tanggal1 AND p.pro_tanggal2
+        LIMIT 1`,
+      [PROMO_KF1.proNomor, cabang],
     );
+    if (promoRows.length === 0) {
+      throw new Error(
+        "Promo Free Short Pant tidak aktif untuk cabang/tanggal ini.",
+      );
+    }
   }
 
   const gift = gifts[0];
@@ -420,21 +430,50 @@ const validateKf1FreeGift = async (connection, items, cabang, header) => {
     );
   }
 
-  // Stok hadiah harus ada (kode+ukuran yang sama dengan baris lain ikut dihitung)
-  const [stokRows] = await connection.query(
-    `SELECT IFNULL(SUM(mst_stok_in - mst_stok_out), 0) AS stok
-       FROM tmasterstok
-      WHERE mst_aktif = 'Y' AND mst_cab = ?
-        AND mst_brg_kode = ? AND mst_ukuran = ?`,
-    [cabang, gift.kode, gift.ukuran],
-  );
-  const qtyDiInvoice = items
-    .filter((i) => i.kode === gift.kode && i.ukuran === gift.ukuran)
-    .reduce((sum, i) => sum + Number(i.jumlah || 0), 0);
-  if (Number(stokRows[0]?.stok || 0) < qtyDiInvoice) {
-    throw new Error(
-      `Stok hadiah Short Pant (${gift.kode} ukuran ${gift.ukuran}) tidak mencukupi.`,
+  if (!opsi.hadiahSudahTercatat) {
+    // Stok hadiah harus ada (kode+ukuran yang sama dengan baris lain ikut dihitung)
+    const [stokRows] = await connection.query(
+      `SELECT IFNULL(SUM(mst_stok_in - mst_stok_out), 0) AS stok
+         FROM tmasterstok
+        WHERE mst_aktif = 'Y' AND mst_cab = ?
+          AND mst_brg_kode = ? AND mst_ukuran = ?`,
+      [cabang, gift.kode, gift.ukuran],
     );
+    const qtyDiInvoice = items
+      .filter((i) => i.kode === gift.kode && i.ukuran === gift.ukuran)
+      .reduce((sum, i) => sum + Number(i.jumlah || 0), 0);
+    if (Number(stokRows[0]?.stok || 0) < qtyDiInvoice) {
+      throw new Error(
+        `Stok hadiah Short Pant (${gift.kode} ukuran ${gift.ukuran}) tidak mencukupi.`,
+      );
+    }
+  }
+};
+
+/**
+ * Hadiah di invoice yang dibuat dari SO sudah divalidasi saat SO disimpan.
+ * Di sini cukup pastikan baris hadiah memang tercatat sebagai hadiah gratis di SO tsb
+ * (mencegah hadiah "siluman" ditambahkan ke invoice parsial).
+ */
+const validateGiftFromSo = async (connection, nomorSo, items) => {
+  const gifts = items.filter((i) => i.isFreeGift);
+  for (const gift of gifts) {
+    if (Number(gift.harga) !== 0 || Number(gift.jumlah) > 1) {
+      throw new Error("Hadiah gratis harus berharga Rp0 dan maksimal 1 pcs.");
+    }
+    const [rows] = await connection.query(
+      `SELECT sod_idrec
+         FROM tso_dtl
+        WHERE sod_so_nomor = ? AND sod_kode = ? AND sod_ukuran = ?
+          AND sod_is_free_gift = 'Y'
+        LIMIT 1`,
+      [nomorSo, gift.kode, gift.ukuran || ""],
+    );
+    if (rows.length === 0) {
+      throw new Error(
+        `Hadiah ${gift.kode} tidak tercatat sebagai hadiah gratis di SO ${nomorSo}.`,
+      );
+    }
   }
 };
 
@@ -2639,7 +2678,10 @@ const saveData = async (payload, user) => {
     // =========================================================================
     const hasFreeGiftItem = validItems.some((item) => item.isFreeGift);
 
-    if (hasFreeGiftItem) {
+    if (hasFreeGiftItem && header.nomorSo) {
+      // Invoice dari SO: hadiah sudah divalidasi saat SO disimpan
+      await validateGiftFromSo(connection, header.nomorSo, validItems);
+    } else if (hasFreeGiftItem) {
       const proNomorFreeItem = header.proNomorFreeItem || header.nomorPromo;
       if (!proNomorFreeItem) {
         throw new Error(
@@ -5965,4 +6007,6 @@ module.exports = {
   recalcKprDiscountForItems,
   findUnitForSale,
   LHK_BORDIR_SQL,
+  validateKf1FreeGift,
+  PROMO_KF1,
 };

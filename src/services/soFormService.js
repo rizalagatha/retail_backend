@@ -135,6 +135,44 @@ const save = async (data, user) => {
   try {
     await connection.beginTransaction();
 
+    // Validasi hadiah gratis: di Surat Pesanan hanya promo Free Short Pant Kiddify (KF1)
+    const hadiahSo = (details || []).filter((d) => d.isFreeGift);
+    if (hadiahSo.length > 0) {
+      // require di dalam fungsi untuk menghindari circular import antar service
+      const {
+        validateKf1FreeGift,
+        PROMO_KF1,
+      } = require("./invoiceFormService");
+      const hadiah = hadiahSo[0];
+      if (!PROMO_KF1.giftKodes.includes(String(hadiah.kode || "").trim())) {
+        throw new Error(
+          "Hadiah gratis di Surat Pesanan hanya untuk promo Free Short Pant Kiddify (KF1).",
+        );
+      }
+
+      // Edit SO: hadiah yang sudah tercatat tidak dicek ulang masa promo & stoknya
+      let hadiahSudahTercatat = false;
+      if (!isNew && header.nomor) {
+        const [ada] = await connection.query(
+          `SELECT 1
+             FROM tso_dtl
+            WHERE sod_so_nomor = ? AND sod_kode = ? AND sod_ukuran = ?
+              AND sod_is_free_gift = 'Y'
+            LIMIT 1`,
+          [header.nomor, hadiah.kode, hadiah.ukuran || ""],
+        );
+        hadiahSudahTercatat = ada.length > 0;
+      }
+
+      await validateKf1FreeGift(
+        connection,
+        details,
+        header.gudang?.kode,
+        { ...header, diskonPersen2: footer?.diskonPersen2 },
+        { hadiahSudahTercatat },
+      );
+    }
+
     // SO yang sudah punya invoice aktif: hanya boleh menambah baris baru
     let modeTambah = false;
     let barisLama = [];
