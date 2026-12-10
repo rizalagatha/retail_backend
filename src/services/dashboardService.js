@@ -967,27 +967,62 @@ const getTotalStock = async (user) => {
 };
 
 const getStockPerCabang = async () => {
-  // Breakdown stok per cabang (untuk KDC hover)
   const query = `
+    WITH open_so AS (
+      SELECT Nomor, so_cab FROM (
+        SELECT y.Nomor, y.so_cab,
+          CASE
+            WHEN y.sts <> 0 THEN 'DICLOSE'
+            WHEN y.StatusKirim = 'TERKIRIM' THEN 'CLOSE'
+            WHEN y.StatusKirim = 'BELUM' AND y.keluar = 0 AND y.minta = '' AND y.pesan = 0 THEN 'OPEN'
+            ELSE 'PROSES'
+          END AS StatusFinal
+        FROM (
+          SELECT x.*,
+            IF(x.QtyInv = 0, 'BELUM', IF(x.QtyInv >= x.QtySO, 'TERKIRIM', 'SEBAGIAN')) AS StatusKirim,
+            IFNULL((SELECT SUM(m.mst_stok_out) FROM tmasterstok m
+                    WHERE m.mst_noreferensi IN (SELECT o.mo_nomor FROM tmutasiout_hdr o WHERE o.mo_so_nomor = x.Nomor)), 0) AS keluar,
+            IFNULL((SELECT mt_nomor FROM tmintabarang_hdr WHERE mt_so = x.Nomor LIMIT 1), '') AS minta,
+            IFNULL((SELECT SUM(mst_stok_in - mst_stok_out) FROM tmasterstokso
+                    WHERE mst_aktif = 'Y' AND mst_nomor_so = x.Nomor), 0) AS pesan
+          FROM (
+            SELECT h.so_nomor AS Nomor, h.so_cab, h.so_close AS sts,
+              IFNULL((SELECT SUM(dd.sod_jumlah) FROM tso_dtl dd WHERE dd.sod_so_nomor = h.so_nomor), 0) AS QtySO,
+              IFNULL((SELECT SUM(dd.invd_jumlah) FROM tinv_hdr hh
+                      JOIN tinv_dtl dd ON dd.invd_inv_nomor = hh.inv_nomor
+                      WHERE hh.inv_sts_pro = 0 AND hh.inv_nomor_so = h.so_nomor), 0) AS QtyInv
+            FROM tso_hdr h
+            WHERE h.so_close = 0 AND h.so_aktif = 'Y'
+          ) x
+        ) y
+      ) z WHERE z.StatusFinal = 'OPEN'
+    ),
+    booked AS (
+      SELECT os.so_cab AS cab, d.sod_kode AS kode, d.sod_ukuran AS ukuran,
+             SUM(d.sod_jumlah - IFNULL(d.sod_scanned, 0)) AS qty
+        FROM open_so os
+        JOIN tso_dtl d ON d.sod_so_nomor = os.Nomor
+       WHERE d.sod_jumlah > IFNULL(d.sod_scanned, 0)
+       GROUP BY os.so_cab, d.sod_kode, d.sod_ukuran
+    ),
+    rak AS (
+      SELECT mst_cab, mst_brg_kode, mst_ukuran, SUM(mst_stok_in - mst_stok_out) AS stok
+        FROM tmasterstok
+       WHERE mst_aktif = 'Y'
+       GROUP BY mst_cab, mst_brg_kode, mst_ukuran
+    )
     SELECT
-      IFNULL(m.mst_cab, 'UNKNOWN') AS kode_cabang,
-      COALESCE(g.gdg_nama, IFNULL(m.mst_cab,'-')) AS nama_cabang,
-      SUM(m.stok) AS totalStock
-    FROM (
-      SELECT mst_brg_kode, mst_ukuran, mst_cab, SUM(mst_stok_in - mst_stok_out) AS stok
-      FROM (
-        SELECT mst_brg_kode, mst_ukuran, mst_stok_in, mst_stok_out, mst_cab, mst_tanggal, mst_aktif FROM tmasterstok
-        UNION ALL
-        SELECT mst_brg_kode, mst_ukuran, mst_stok_in, mst_stok_out, mst_cab, mst_tanggal, mst_aktif FROM tmasterstokso
-      ) t
-      WHERE t.mst_aktif = 'Y'
-      GROUP BY mst_cab, mst_brg_kode, mst_ukuran
-    ) m
-    LEFT JOIN tgudang g ON g.gdg_kode = m.mst_cab
-    GROUP BY m.mst_cab, g.gdg_nama
+      IFNULL(r.mst_cab, 'UNKNOWN') AS kode_cabang,
+      COALESCE(g.gdg_nama, IFNULL(r.mst_cab, '-')) AS nama_cabang,
+      SUM(r.stok - IFNULL(b.qty, 0)) AS totalStock
+    FROM rak r
+    JOIN tbarangdc a ON a.brg_kode = r.mst_brg_kode
+                    AND a.brg_aktif = 0 AND a.brg_logstok = 'Y'
+    LEFT JOIN booked b ON b.cab = r.mst_cab AND b.kode = r.mst_brg_kode AND b.ukuran = r.mst_ukuran
+    LEFT JOIN tgudang g ON g.gdg_kode = r.mst_cab
+    GROUP BY r.mst_cab, g.gdg_nama
     ORDER BY totalStock DESC;
   `;
-
   const [rows] = await pool.query(query);
   return rows;
 };
