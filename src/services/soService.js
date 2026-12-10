@@ -916,7 +916,7 @@ const trackOrderTimeline = async (nomorSO) => {
         let imageUrl = "";
         if (r.sod_sd_nomor) {
           const cabang = r.sod_sd_nomor.substring(0, 3);
-          imageUrl = `https://103.94.238.252/images/${cabang}/${r.sod_sd_nomor}.jpg`;
+          imageUrl = `/images/${cabang}/${r.sod_sd_nomor}.jpg`;
         } else if (r.gambar_produk) {
           imageUrl = r.gambar_produk;
         }
