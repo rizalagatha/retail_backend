@@ -2064,6 +2064,47 @@ const hargaSetelahPromo = (harga, disc) => {
   return harga - Math.max(0, Math.min(potong, harga));
 };
 
+const OPEN_SO_BOOKED_CTE = `
+  WITH open_so AS (
+    SELECT Nomor FROM (
+      SELECT y.Nomor,
+        CASE
+          WHEN y.sts <> 0 THEN 'DICLOSE'
+          WHEN y.StatusKirim = 'TERKIRIM' THEN 'CLOSE'
+          WHEN y.StatusKirim = 'BELUM' AND y.keluar = 0 AND y.minta = '' AND y.pesan = 0 THEN 'OPEN'
+          ELSE 'PROSES'
+        END AS StatusFinal
+      FROM (
+        SELECT x.*,
+          IF(x.QtyInv = 0, 'BELUM', IF(x.QtyInv >= x.QtySO, 'TERKIRIM', 'SEBAGIAN')) AS StatusKirim,
+          IFNULL((SELECT SUM(m.mst_stok_out) FROM tmasterstok m
+                  WHERE m.mst_noreferensi IN (SELECT o.mo_nomor FROM tmutasiout_hdr o WHERE o.mo_so_nomor = x.Nomor)), 0) AS keluar,
+          IFNULL((SELECT mt_nomor FROM tmintabarang_hdr WHERE mt_so = x.Nomor LIMIT 1), '') AS minta,
+          IFNULL((SELECT SUM(mst_stok_in - mst_stok_out) FROM tmasterstokso
+                  WHERE mst_aktif = 'Y' AND mst_nomor_so = x.Nomor), 0) AS pesan
+        FROM (
+          SELECT h.so_nomor AS Nomor, h.so_close AS sts,
+            IFNULL((SELECT SUM(dd.sod_jumlah) FROM tso_dtl dd WHERE dd.sod_so_nomor = h.so_nomor), 0) AS QtySO,
+            IFNULL((SELECT SUM(dd.invd_jumlah) FROM tinv_hdr hh
+                    JOIN tinv_dtl dd ON dd.invd_inv_nomor = hh.inv_nomor
+                    WHERE hh.inv_sts_pro = 0 AND hh.inv_nomor_so = h.so_nomor), 0) AS QtyInv
+          FROM tso_hdr h
+          WHERE h.so_close = 0 AND h.so_aktif = 'Y' AND h.so_cab = ?
+        ) x
+      ) y
+    ) z
+    WHERE z.StatusFinal = 'OPEN'
+  ),
+  booked AS (
+    SELECT d.sod_kode AS kode, d.sod_ukuran AS ukuran,
+           SUM(d.sod_jumlah - IFNULL(d.sod_scanned, 0)) AS qty
+      FROM open_so os
+      JOIN tso_dtl d ON d.sod_so_nomor = os.Nomor
+     WHERE d.sod_jumlah > IFNULL(d.sod_scanned, 0)
+     GROUP BY d.sod_kode, d.sod_ukuran
+  )
+`;
+
 /**
  * @description Pencarian stok publik berdasarkan cabang (Telah dikurangi Booking/SO)
  * Stok, booking, dan harga dihitung sekali per kode|ukuran (derived table),
@@ -2079,13 +2120,15 @@ const getPublicStock = async (
 
   const namaExpr = `TRIM(CONCAT(IFNULL(b.brg_jeniskaos,''), ' ', IFNULL(b.brg_tipe,''), ' ', IFNULL(b.brg_lengan,''), ' ', IFNULL(b.brg_jeniskain,''), ' ', IFNULL(b.brg_warna,'')))`;
 
-  // Urutan placeholder di SQL: stok (cabang, [sejak]) -> booking (cabang) -> keyword
-  const params = [cabang];
-  if (sejak) params.push(sejak);
+  // Urutan placeholder: CTE (cabang) -> stok (cabang, [sejak]) -> keyword
+  const params = [];
   if (includeBooking) params.push(cabang);
+  params.push(cabang);
+  if (sejak) params.push(sejak);
   if (kw) params.push(`%${kw}%`, `%${kw}%`);
 
   const query = `
+    ${includeBooking ? OPEN_SO_BOOKED_CTE : ""}
     SELECT
       b.brg_kode AS kode,
       b.brg_jeniskain AS jenis_kain,
@@ -2097,7 +2140,7 @@ const getPublicStock = async (
       h.harga AS harga,
       b.brg_gambar_url AS gambar_fallback,
       IFNULL(b.brg_urutan_tampil, 9999) AS urutan,
-      (s.stok ${includeBooking ? "+ IFNULL(bk.qty, 0)" : ""}) AS stok
+      (s.stok ${includeBooking ? "- IFNULL(bk.qty, 0)" : ""}) AS stok
     FROM (
       SELECT mst_brg_kode AS kode, mst_ukuran AS ukuran,
              SUM(mst_stok_in - mst_stok_out) AS stok
@@ -2113,15 +2156,11 @@ const getPublicStock = async (
     ) h ON h.brgd_kode = s.kode AND h.brgd_ukuran = s.ukuran
     ${
       includeBooking
-        ? `LEFT JOIN (
-      SELECT mst_brg_kode, mst_ukuran, SUM(mst_stok_in - mst_stok_out) AS qty
-        FROM tmasterstokso
-       WHERE mst_aktif = 'Y' AND mst_cab = ?
-       GROUP BY mst_brg_kode, mst_ukuran
-    ) bk ON bk.mst_brg_kode = s.kode AND bk.mst_ukuran = s.ukuran`
+        ? `LEFT JOIN booked bk ON bk.kode = s.kode AND bk.ukuran = s.ukuran`
         : ""
     }
-    ${kw ? `WHERE (b.brg_kode LIKE ? OR ${namaExpr} LIKE ?)` : ""}
+    WHERE b.brg_aktif = 0 AND b.brg_logstok = 'Y'
+    ${kw ? `AND (b.brg_kode LIKE ? OR ${namaExpr} LIKE ?)` : ""}
   `;
 
   // Query stok jalan paralel dengan peta foto/terjual/promo yang di-cache
