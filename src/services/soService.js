@@ -2160,7 +2160,7 @@ const getPublicStock = async (
 
 // Stok pameran: stok B02 (tmasterstok) dikurangi penjualan bazar yang belum di-klerek.
 // Setelah klerek, tmasterstok sudah berkurang, jadi invoice itu tidak dihitung lagi.
-const PAMERAN_BRANCHES = ["B02"];
+const PAMERAN_BRANCHES = ["K06"];
 // Penjualan bazar sebelum tanggal ini tidak ikut mengurangi stok pameran
 const PAMERAN_MULAI = "2026-01-01";
 
