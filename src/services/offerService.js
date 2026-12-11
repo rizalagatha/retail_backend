@@ -107,9 +107,13 @@ const getOfferDetails = async (nomor) => {
                 THEN d.pend_custom_nama 
             WHEN f.sd_nama IS NOT NULL 
                 THEN f.sd_nama
-            ELSE IFNULL(
+            ELSE COALESCE(
                 NULLIF(TRIM(CONCAT(a.brg_jeniskaos, " ", a.brg_tipe, " ", a.brg_lengan, " ", a.brg_jeniskain, " ", a.brg_warna)), ""),
-                IFNULL(pbd.pbd_deskripsi, "Barang Umum")
+                (SELECT pbd.pbd_deskripsi
+                   FROM tpengajuanharga_barang_draft pbd
+                  WHERE pbd.pbd_kode_barang_draft = d.pend_kode
+                  LIMIT 1),
+                "Barang Umum"
             )
         END AS Nama,
         d.pend_ukuran AS ukuran,
@@ -123,7 +127,6 @@ const getOfferDetails = async (nomor) => {
     LEFT JOIN tbarangdc a ON a.brg_kode = d.pend_kode
     LEFT JOIN tbarangdc_dtl b ON b.brgd_kode = d.pend_kode AND b.brgd_ukuran = d.pend_ukuran
     LEFT JOIN tsodtf_hdr f ON f.sd_nomor = d.pend_sd_nomor
-    LEFT JOIN tpengajuanharga_barang_draft pbd ON pbd.pbd_kode_barang_draft = d.pend_kode
     WHERE d.pend_nomor = ?
     ORDER BY d.pend_nourut;
   `;

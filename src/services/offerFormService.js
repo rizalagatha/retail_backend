@@ -971,26 +971,32 @@ const getDataForPrint = async (nomor) => {
 
     const [rawDetails] = await connection.query(
       `
-        SELECT 
-            d.pend_kode AS kode, 
-            CASE 
-                WHEN d.pend_custom = 'Y' AND NULLIF(d.pend_custom_nama, '') IS NOT NULL 
-                    THEN d.pend_custom_nama 
-                WHEN f.sd_nama IS NOT NULL 
-                    THEN f.sd_nama
-                ELSE IFNULL(
-                    NULLIF(TRIM(CONCAT(a.brg_jeniskaos, " ", a.brg_tipe, " ", a.brg_lengan, " ", a.brg_jeniskain, " ", a.brg_warna)), ""),
-                    IFNULL(pbd.pbd_deskripsi, "Jasa Cetak")
-                )
-            END AS nama_barang,
-            d.pend_ukuran AS ukuran, d.pend_jumlah AS qty, d.pend_harga AS harga,
-            d.pend_diskon AS diskon, (d.pend_jumlah * (d.pend_harga - d.pend_diskon)) as total
-        FROM tpenawaran_dtl d
-        LEFT JOIN tbarangdc a ON a.brg_kode = d.pend_kode
-        LEFT JOIN tsodtf_hdr f ON f.sd_nomor = d.pend_sd_nomor
-        LEFT JOIN tpengajuanharga_barang_draft pbd ON pbd.pbd_kode_barang_draft = d.pend_kode
-        WHERE d.pend_nomor = ? 
-        ORDER BY d.pend_nourut
+      SELECT 
+        d.pend_kode AS kode, 
+        d.pend_custom,
+        d.pend_custom_data,
+        d.pend_custom_nama,
+        CASE 
+            WHEN d.pend_custom = 'Y' AND NULLIF(d.pend_custom_nama, '') IS NOT NULL 
+                THEN d.pend_custom_nama 
+            WHEN f.sd_nama IS NOT NULL 
+                THEN f.sd_nama
+            ELSE COALESCE(
+                NULLIF(TRIM(CONCAT(a.brg_jeniskaos, " ", a.brg_tipe, " ", a.brg_lengan, " ", a.brg_jeniskain, " ", a.brg_warna)), ""),
+                (SELECT pbd.pbd_deskripsi
+                  FROM tpengajuanharga_barang_draft pbd
+                 WHERE pbd.pbd_kode_barang_draft = d.pend_kode
+                 LIMIT 1),
+                "Jasa Cetak"
+            )
+        END AS nama_barang,
+        d.pend_ukuran AS ukuran, d.pend_jumlah AS qty, d.pend_harga AS harga,
+        d.pend_diskon AS diskon, (d.pend_jumlah * (d.pend_harga - d.pend_diskon)) AS total
+    FROM tpenawaran_dtl d
+    LEFT JOIN tbarangdc a ON a.brg_kode = d.pend_kode
+    LEFT JOIN tsodtf_hdr f ON f.sd_nomor = d.pend_sd_nomor
+    WHERE d.pend_nomor = ? 
+    ORDER BY d.pend_nourut
     `,
       [nomor],
     );
