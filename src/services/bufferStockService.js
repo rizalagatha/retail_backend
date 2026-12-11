@@ -125,10 +125,11 @@ const updateBufferStock = async (updateDc, updateStore) => {
 const getList = async (filters) => {
   const { cabang, tampilkanBufferNol, kaosan, reszo } = filters;
 
-  let bufferFilter = "";
-  if (tampilkanBufferNol === "false") {
-    bufferFilter = "AND IFNULL(b2.brgd_min, 0) <> 0";
-  }
+  const isHideZeroBuffer = tampilkanBufferNol === "false";
+  const bufferJoinType = isHideZeroBuffer ? "INNER JOIN" : "LEFT JOIN";
+  const bufferJoinCond = isHideZeroBuffer
+    ? "ON b2.brgd_kode = b.brgd_kode AND b2.brgd_ukuran = b.brgd_ukuran AND b2.brgd_cab = ? AND IFNULL(b2.brgd_min, 0) <> 0"
+    : "ON b2.brgd_kode = b.brgd_kode AND b2.brgd_ukuran = b.brgd_ukuran AND b2.brgd_cab = ?";
 
   let brandFilter = "";
   if (kaosan === "true" && reszo === "false") {
@@ -137,110 +138,90 @@ const getList = async (filters) => {
     brandFilter = 'AND a.brg_ktg <> ""';
   }
 
-  // --- [PERBAIKAN LOGIKA] ---
-  // Kita bungkus subquery lagi (menjadi z) agar nilai `Stok`, `MinBuffer`, dan `Sudah_Minta`
-  // bisa dipanggil langsung untuk menghitung `Harus_Minta`, bukan mengulang syntax-nya panjang lebar.
   const query = `
     SELECT 
-        z.*,
-        -- Harus_Minta hanya mengejar MinBuffer, dan dikurangi barang yang sedang di jalan
-        GREATEST(0, IF(
-            (z.Stok + z.Sudah_Minta) < z.MinBuffer AND z.MinBuffer > 0, 
-            z.MinBuffer - (z.Stok + z.Sudah_Minta), 
-            0
-        )) AS Harus_Minta,
-        
-        CASE
-            WHEN GREATEST(0, IF((z.Stok + z.Sudah_Minta) < z.MinBuffer AND z.MinBuffer > 0, z.MinBuffer - (z.Stok + z.Sudah_Minta), 0)) > 0 THEN 'Harus Minta'
-            WHEN z.Sudah_Minta > 0 THEN 'Sudah Minta'
-            ELSE 'Cukup'
-        END AS Status
+      z.*,
+      (z.OTW_Minta + z.OTW_PL + z.OTW_SJ) AS Sudah_Minta,
+      GREATEST(0, IF(
+        (z.Stok + z.OTW_Minta + z.OTW_PL + z.OTW_SJ) < z.MinBuffer AND z.MinBuffer > 0,
+        z.MinBuffer - (z.Stok + z.OTW_Minta + z.OTW_PL + z.OTW_SJ),
+        0
+      )) AS Harus_Minta,
+      CASE
+        WHEN GREATEST(0, IF((z.Stok + z.OTW_Minta + z.OTW_PL + z.OTW_SJ) < z.MinBuffer AND z.MinBuffer > 0, z.MinBuffer - (z.Stok + z.OTW_Minta + z.OTW_PL + z.OTW_SJ), 0)) > 0 THEN 'Harus Minta'
+        WHEN (z.OTW_Minta + z.OTW_PL + z.OTW_SJ) > 0 THEN 'Sudah Minta'
+        ELSE 'Cukup'
+      END AS Status
     FROM (
+      SELECT 
+        a.brg_ktgp AS KtgProduk,
+        a.brg_kode AS Kode,
+        TRIM(CONCAT(a.brg_jeniskaos, " ", a.brg_tipe, " ", a.brg_lengan, " ", a.brg_jeniskain, " ", a.brg_warna)) AS Nama,
+        b.brgd_ukuran AS Ukuran,
+        b.brgd_barcode AS Barcode,
+        IFNULL(b2.brgd_min, 0) AS MinBuffer,
+        IFNULL(b2.brgd_max, 0) AS MaxBuffer,
+        IFNULL(stk.Stok, 0) AS Stok,
+        IFNULL(mt.OTW_Minta, 0) AS OTW_Minta,
+        IFNULL(pl.OTW_PL, 0) AS OTW_PL,
+        IFNULL(sj.OTW_SJ, 0) AS OTW_SJ
+      FROM tbarangdc a
+      INNER JOIN tbarangdc_dtl b 
+        ON b.brgd_kode = a.brg_kode
+      ${bufferJoinType} tbarangdc_dtl2 b2 
+        ${bufferJoinCond}
+      LEFT JOIN (
         SELECT 
-            a.brg_ktgp AS KtgProduk, a.brg_kode AS Kode, 
-            TRIM(CONCAT(a.brg_jeniskaos, " ", a.brg_tipe, " ", a.brg_lengan, " ", a.brg_jeniskain, " ", a.brg_warna)) AS Nama,
-            b.brgd_ukuran AS Ukuran, b.brgd_barcode AS Barcode,
-            
-            IFNULL(b2.brgd_min, 0) AS MinBuffer, 
-            IFNULL(b2.brgd_max, 0) AS MaxBuffer,
-            
-            IFNULL((
-                SELECT SUM(m.mst_stok_in - m.mst_stok_out) FROM tmasterstok m
-                WHERE m.mst_aktif = "Y" AND m.mst_cab = ? AND m.mst_brg_kode = a.brg_kode AND m.mst_ukuran = b.brgd_ukuran
-            ), 0) AS Stok,
-
-            -- =========================================================
-            -- GABUNGAN 3 FASE BARANG GANTUNG (Sudah_Minta)
-            -- =========================================================
-            (
-                IFNULL((
-                    SELECT SUM(mtd.mtd_jumlah) FROM tmintabarang_hdr mth 
-                    JOIN tmintabarang_dtl mtd ON mtd.mtd_nomor = mth.mt_nomor 
-                    WHERE (mth.mt_closing = 'N' AND mth.mt_close = 'N') 
-                      AND mth.mt_cab = ? AND mtd.mtd_kode = a.brg_kode AND mtd.mtd_ukuran = b.brgd_ukuran
-                ), 0) 
-                +
-                IFNULL((
-                    SELECT SUM(pld.pld_jumlah) FROM tpacking_list_hdr plh 
-                    JOIN tpacking_list_dtl pld ON pld.pld_nomor = plh.pl_nomor 
-                    WHERE plh.pl_status = 'O' 
-                      AND plh.pl_cab_tujuan = ? AND pld.pld_kode = a.brg_kode AND pld.pld_ukuran = b.brgd_ukuran
-                ), 0) 
-                +
-                IFNULL((
-                    SELECT SUM(sjd.sjd_jumlah) FROM tdc_sj_hdr sjh 
-                    JOIN tdc_sj_dtl sjd ON sjd.sjd_nomor = sjh.sj_nomor 
-                    WHERE sjh.sj_noterima = '' 
-                      AND sjh.sj_kecab = ? AND sjd.sjd_kode = a.brg_kode AND sjd.sjd_ukuran = b.brgd_ukuran
-                ), 0)
-            ) AS Sudah_Minta,
-
-            -- Di dalam SELECT inner (subquery z), tambahkan setelah Sudah_Minta:
-            IFNULL((
-                SELECT SUM(mtd.mtd_jumlah) FROM tmintabarang_hdr mth 
-                JOIN tmintabarang_dtl mtd ON mtd.mtd_nomor = mth.mt_nomor 
-                WHERE (mth.mt_closing = 'N' AND mth.mt_close = 'N') 
-                  AND mth.mt_cab = ? AND mtd.mtd_kode = a.brg_kode AND mtd.mtd_ukuran = b.brgd_ukuran
-            ), 0) AS OTW_Minta,
-
-            IFNULL((
-                SELECT SUM(pld.pld_jumlah) FROM tpacking_list_hdr plh 
-                JOIN tpacking_list_dtl pld ON pld.pld_nomor = plh.pl_nomor 
-                WHERE plh.pl_status = 'O' 
-                  AND plh.pl_cab_tujuan = ? AND pld.pld_kode = a.brg_kode AND pld.pld_ukuran = b.brgd_ukuran
-            ), 0) AS OTW_PL,
-
-            IFNULL((
-                SELECT SUM(sjd.sjd_jumlah) FROM tdc_sj_hdr sjh 
-                JOIN tdc_sj_dtl sjd ON sjd.sjd_nomor = sjh.sj_nomor 
-                WHERE sjh.sj_noterima = '' 
-                  AND sjh.sj_kecab = ? AND sjd.sjd_kode = a.brg_kode AND sjd.sjd_ukuran = b.brgd_ukuran
-            ), 0) AS OTW_SJ
-
-        FROM tbarangdc a
-        JOIN tbarangdc_dtl b ON b.brgd_kode = a.brg_kode
-        LEFT JOIN tbarangdc_dtl2 b2 ON b2.brgd_kode = b.brgd_kode AND b2.brgd_ukuran = b.brgd_ukuran AND b2.brgd_cab = ?
-        
-        WHERE a.brg_aktif = 0 AND a.brg_logstok = "Y" AND a.brg_ktgp = "REGULER"
-        ${bufferFilter}
+          mst_brg_kode, 
+          mst_ukuran, 
+          SUM(mst_stok_in - mst_stok_out) AS Stok
+        FROM tmasterstok
+        WHERE mst_aktif = 'Y' AND mst_cab = ?
+        GROUP BY mst_brg_kode, mst_ukuran
+      ) stk 
+        ON stk.mst_brg_kode = b.brgd_kode AND stk.mst_ukuran = b.brgd_ukuran
+      LEFT JOIN (
+        SELECT 
+          mtd.mtd_kode, 
+          mtd.mtd_ukuran, 
+          SUM(mtd.mtd_jumlah) AS OTW_Minta
+        FROM tmintabarang_hdr mth
+        INNER JOIN tmintabarang_dtl mtd ON mtd.mtd_nomor = mth.mt_nomor
+        WHERE mth.mt_closing = 'N' AND mth.mt_close = 'N' AND mth.mt_cab = ?
+        GROUP BY mtd.mtd_kode, mtd.mtd_ukuran
+      ) mt 
+        ON mt.mtd_kode = b.brgd_kode AND mt.mtd_ukuran = b.brgd_ukuran
+      LEFT JOIN (
+        SELECT 
+          pld.pld_kode, 
+          pld.pld_ukuran, 
+          SUM(pld.pld_jumlah) AS OTW_PL
+        FROM tpacking_list_hdr plh
+        INNER JOIN tpacking_list_dtl pld ON pld.pld_nomor = plh.pl_nomor
+        WHERE plh.pl_status = 'O' AND plh.pl_cab_tujuan = ?
+        GROUP BY pld.pld_kode, pld.pld_ukuran
+      ) pl 
+        ON pl.pld_kode = b.brgd_kode AND pl.pld_ukuran = b.brgd_ukuran
+      LEFT JOIN (
+        SELECT 
+          sjd.sjd_kode, 
+          sjd.sjd_ukuran, 
+          SUM(sjd.sjd_jumlah) AS OTW_SJ
+        FROM tdc_sj_hdr sjh
+        INNER JOIN tdc_sj_dtl sjd ON sjd.sjd_nomor = sjh.sj_nomor
+        WHERE sjh.sj_noterima = '' AND sjh.sj_kecab = ?
+        GROUP BY sjd.sjd_kode, sjd.sjd_ukuran
+      ) sj 
+        ON sj.sjd_kode = b.brgd_kode AND sj.sjd_ukuran = b.brgd_ukuran
+      WHERE a.brg_aktif = 0 
+        AND a.brg_logstok = 'Y' 
+        AND a.brg_ktgp = 'REGULER'
         ${brandFilter}
-    ) z 
+    ) z
     ORDER BY z.Nama, z.Ukuran
   `;
 
-  // Karena 3 parameter dihilangkan dari IF statement sebelumnya,
-  // parameternya sekarang susut dari 8 menjadi 5.
-  const params = [
-    cabang, // Untuk Stok Fisik
-    cabang, // Untuk Minta (Fase 1) - Sudah_Minta
-    cabang, // Untuk PL (Fase 2) - Sudah_Minta
-    cabang, // Untuk SJ (Fase 3) - Sudah_Minta
-    cabang, // Untuk OTW_Minta
-    cabang, // Untuk OTW_PL
-    cabang, // Untuk OTW_SJ
-    cabang, // Untuk Master Buffer b2
-  ];
-
+  const params = [cabang, cabang, cabang, cabang, cabang];
   const [rows] = await pool.query(query, params);
   return rows;
 };

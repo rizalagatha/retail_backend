@@ -75,7 +75,8 @@ const getPriceProposals = async (filters) => {
   const belumApproval =
     filters.belumApproval === "true" || filters.belumApproval === true;
 
-  let params = [startDate, endDate];
+  // Parameter untuk subquery JOIN (startDate, endDate) + WHERE utama (startDate, endDate)
+  let params = [startDate, endDate, startDate, endDate, startDate, endDate];
 
   let query = `
     SELECT 
@@ -98,11 +99,7 @@ const getPriceProposals = async (filters) => {
       h.ph_status_updated AS statusUpdated,
       h.ph_ref_so_spk AS refSoSpk,
       h.ph_ref_invoice AS refInvoice,
-      (
-        SELECT MIN(d.sod_so_nomor)
-        FROM tso_dtl d
-        WHERE d.sod_ph_nomor = h.ph_nomor
-      ) AS soKaosanNomor,
+      so.soKaosanNomor,
       h.ph_cab AS cabang,
       h.user_create AS created,
       CASE 
@@ -110,30 +107,36 @@ const getPriceProposals = async (filters) => {
         WHEN h.ph_custom = 'Y' THEN 'Custom'
         ELSE 'Stok'
       END AS ketersediaan,
-      COALESCE(
-        (
-          SELECT b.pbd_kode_barang_draft
-          FROM tpengajuanharga_barang_draft b
-          WHERE b.pbd_nomor = h.ph_nomor
-            AND b.pbd_kategori = 'UTAMA'
-            AND b.pbd_kode_barang_draft IS NOT NULL
-          ORDER BY b.pbd_id DESC
-          LIMIT 1
-        ),
-        h.ph_kode_barang_draft
-      ) AS kodeBarangDraft,
-      (
-        SELECT b.pbd_finalized_kode
-        FROM tpengajuanharga_barang_draft b
-        WHERE b.pbd_nomor = h.ph_nomor
-          AND b.pbd_kategori = 'UTAMA'
-          AND b.pbd_finalized_kode IS NOT NULL
-        ORDER BY b.pbd_id DESC
-        LIMIT 1
-      ) AS kodeBarangFinal,
+      COALESCE(pbd.kodeBarangDraft, h.ph_kode_barang_draft) AS kodeBarangDraft,
+      pbd.kodeBarangFinal,
       h.ph_celana_kode_barang_draft AS kodeCelanaDraft
     FROM tpengajuanharga h
     LEFT JOIN tcustomer c ON c.cus_kode = h.ph_kd_cus
+    LEFT JOIN (
+      SELECT d.sod_ph_nomor, MIN(d.sod_so_nomor) AS soKaosanNomor
+      FROM tso_dtl d
+      INNER JOIN tpengajuanharga h_so ON h_so.ph_nomor = d.sod_ph_nomor
+      WHERE h_so.ph_tanggal BETWEEN ? AND ?
+      GROUP BY d.sod_ph_nomor
+    ) so ON so.sod_ph_nomor = h.ph_nomor
+    LEFT JOIN (
+      SELECT 
+        b.pbd_nomor,
+        SUBSTRING_INDEX(
+          GROUP_CONCAT(b.pbd_kode_barang_draft ORDER BY b.pbd_id DESC SEPARATOR '|||'),
+          '|||', 1
+        ) AS kodeBarangDraft,
+        SUBSTRING_INDEX(
+          GROUP_CONCAT(b.pbd_finalized_kode ORDER BY b.pbd_id DESC SEPARATOR '|||'),
+          '|||', 1
+        ) AS kodeBarangFinal
+      FROM tpengajuanharga_barang_draft b
+      INNER JOIN tpengajuanharga h_pbd ON h_pbd.ph_nomor = b.pbd_nomor
+      WHERE h_pbd.ph_tanggal BETWEEN ? AND ?
+        AND b.pbd_kategori = 'UTAMA'
+        AND (b.pbd_kode_barang_draft IS NOT NULL OR b.pbd_finalized_kode IS NOT NULL)
+      GROUP BY b.pbd_nomor
+    ) pbd ON pbd.pbd_nomor = h.ph_nomor
     WHERE h.ph_tanggal BETWEEN ? AND ?
   `;
 
@@ -154,7 +157,6 @@ const getPriceProposals = async (filters) => {
   const [rows] = await pool.query(query, params);
   return rows;
 };
-
 // Urutan size resmi buat sorting tampilan detail — mirror dari priceProposalFormService
 const SIZE_ORDER_FOR_DETAIL = [
   "ALLSIZE",
@@ -605,24 +607,24 @@ const syncProduksiStatus = async () => {
  */
 const syncBarangDiterimaDcStatus = async () => {
   const [rows] = await pool.query(`
-    SELECT * FROM (
-      SELECT h.ph_nomor, h.ph_ref_so_spk,
-        COALESCE(
-          pbd.pbd_finalized_kode,
-          (SELECT phs_kode FROM tpengajuanharga_size WHERE phs_nomor = h.ph_nomor LIMIT 1)
-        ) AS kodeBarang
-      FROM tpengajuanharga h
-      LEFT JOIN tpengajuanharga_barang_draft pbd 
-        ON pbd.pbd_nomor = h.ph_nomor AND pbd.pbd_finalized_kode IS NOT NULL
-      WHERE h.ph_status = 'PRODUKSI'
-        AND h.ph_ref_so_spk IS NOT NULL AND h.ph_ref_so_spk <> ''
-    ) x
-    WHERE x.kodeBarang IS NOT NULL AND EXISTS (
-      SELECT 1 FROM tdc_stbj_dtl d
-      JOIN kencanaprint.tspk s ON s.spk_nomor = d.tsd_spk_nomor
-      WHERE s.spk_so_ref = x.ph_ref_so_spk AND s.spk_is_so = 0 AND d.tsd_kode = x.kodeBarang
-    )
-  `);
+  SELECT DISTINCT 
+    h.ph_nomor, 
+    h.ph_ref_so_spk,
+    d.tsd_kode AS kodeBarang
+  FROM tpengajuanharga h
+  INNER JOIN kencanaprint.tspk s 
+    ON s.spk_so_ref = h.ph_ref_so_spk AND s.spk_is_so = 0
+  INNER JOIN tdc_stbj_dtl d 
+    ON d.tsd_spk_nomor = s.spk_nomor
+  LEFT JOIN tpengajuanharga_barang_draft pbd 
+    ON pbd.pbd_nomor = h.ph_nomor AND pbd.pbd_finalized_kode = d.tsd_kode
+  LEFT JOIN tpengajuanharga_size phs 
+    ON phs.phs_nomor = h.ph_nomor AND phs.phs_kode = d.tsd_kode
+  WHERE h.ph_status = 'PRODUKSI'
+    AND h.ph_tanggal >= DATE_SUB(CURDATE(), INTERVAL 180 DAY)
+    AND h.ph_ref_so_spk IS NOT NULL AND h.ph_ref_so_spk <> ''
+    AND (pbd.pbd_nomor IS NOT NULL OR phs.phs_nomor IS NOT NULL)
+`);
 
   let synced = 0;
   for (const row of rows) {
@@ -647,28 +649,39 @@ const syncBarangDiterimaDcStatus = async () => {
  */
 const syncReadyStoreStatus = async () => {
   const [rows] = await pool.query(`
-    SELECT DISTINCT h.ph_nomor
-    FROM tpengajuanharga h
-    WHERE h.ph_status IN ('ACC_DC', 'PRODUKSI', 'BARANG_DITERIMA_DC')
-      AND EXISTS (
-        SELECT 1 FROM tso_dtl d WHERE d.sod_ph_nomor = h.ph_nomor
-      )
-      AND NOT EXISTS (
-        SELECT 1 FROM tso_dtl d
-        WHERE d.sod_ph_nomor = h.ph_nomor
-          AND (
-            d.sod_scanned < d.sod_jumlah
-            OR IFNULL((
-              SELECT SUM(m.mst_stok_in - m.mst_stok_out)
-              FROM tmasterstokso m
-              WHERE m.mst_aktif = 'Y'
-                AND m.mst_brg_kode = d.sod_kode
-                AND m.mst_ukuran = d.sod_ukuran
-                AND m.mst_nomor_so = d.sod_so_nomor
-            ), 0) < d.sod_jumlah
-          )
-      )
-  `);
+  SELECT d.sod_ph_nomor AS ph_nomor
+  FROM tpengajuanharga h
+  INNER JOIN tso_dtl d ON d.sod_ph_nomor = h.ph_nomor
+  LEFT JOIN (
+    SELECT 
+      m.mst_nomor_so,
+      m.mst_brg_kode,
+      m.mst_ukuran,
+      SUM(m.mst_stok_in - m.mst_stok_out) AS total_stok
+    FROM tmasterstokso m
+    INNER JOIN (
+      SELECT DISTINCT d2.sod_so_nomor
+      FROM tpengajuanharga h2
+      INNER JOIN tso_dtl d2 ON d2.sod_ph_nomor = h2.ph_nomor
+      WHERE h2.ph_status IN ('ACC_DC', 'PRODUKSI', 'BARANG_DITERIMA_DC')
+        AND h2.ph_tanggal >= DATE_SUB(CURDATE(), INTERVAL 180 DAY)
+    ) target_so ON target_so.sod_so_nomor = m.mst_nomor_so
+    WHERE m.mst_aktif = 'Y'
+    GROUP BY m.mst_nomor_so, m.mst_brg_kode, m.mst_ukuran
+  ) stok 
+    ON stok.mst_nomor_so = d.sod_so_nomor
+    AND stok.mst_brg_kode = d.sod_kode
+    AND stok.mst_ukuran = d.sod_ukuran
+  WHERE h.ph_status IN ('ACC_DC', 'PRODUKSI', 'BARANG_DITERIMA_DC')
+    AND h.ph_tanggal >= DATE_SUB(CURDATE(), INTERVAL 180 DAY)
+  GROUP BY d.sod_ph_nomor
+  HAVING SUM(
+    CASE 
+      WHEN d.sod_scanned < d.sod_jumlah OR IFNULL(stok.total_stok, 0) < d.sod_jumlah 
+      THEN 1 ELSE 0 
+    END
+  ) = 0
+`);
 
   let synced = 0;
   for (const row of rows) {
