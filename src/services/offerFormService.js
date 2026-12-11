@@ -719,9 +719,12 @@ const getOfferForEdit = async (nomor) => {
       SELECT 
         d.pend_kode AS kode, IFNULL(b.brgd_barcode, "") AS barcode,
         IF(d.pend_custom = 'Y', d.pend_custom_nama, 
-          IFNULL(
+          COALESCE(
             NULLIF(TRIM(CONCAT(a.brg_jeniskaos, " ", a.brg_tipe, " ", a.brg_lengan, " ", a.brg_jeniskain, " ", a.brg_warna)), ""),
-            pbd.pbd_deskripsi
+            (SELECT pbd.pbd_deskripsi
+              FROM tpengajuanharga_barang_draft pbd
+             WHERE pbd.pbd_kode_barang_draft = d.pend_kode
+            LIMIT 1)
           )
         ) AS nama,
         d.pend_ukuran AS ukuran,
@@ -737,11 +740,10 @@ const getOfferForEdit = async (nomor) => {
       FROM tpenawaran_dtl d
       LEFT JOIN tbarangdc a ON a.brg_kode = d.pend_kode
       LEFT JOIN tbarangdc_dtl b ON b.brgd_kode = d.pend_kode AND b.brgd_ukuran = d.pend_ukuran
-      LEFT JOIN tpengajuanharga_barang_draft pbd ON pbd.pbd_kode_barang_draft = d.pend_kode
       LEFT JOIN (
         SELECT mst_brg_kode, mst_ukuran, SUM(mst_stok_in - mst_stok_out) AS Stok 
         FROM tmasterstok WHERE mst_aktif = "Y" AND mst_cab = ? GROUP BY mst_brg_kode, mst_ukuran
-      ) stok ON stok.mst_brg_kode = d.pend_kode AND stok.mst_ukuran = d.pend_ukuran
+        ) stok ON stok.mst_brg_kode = d.pend_kode AND stok.mst_ukuran = d.pend_ukuran
       WHERE d.pend_nomor = ? ORDER BY d.pend_nourut;
     `;
     const [itemsData] = await connection.query(itemsQuery, [h.gdg_kode, nomor]);
