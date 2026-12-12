@@ -1,9 +1,68 @@
 const pool = require("../config/database");
-const { get } = require("../routes/soRoutes");
+
+const NAMA_BARANG_EXPR = `TRIM(CONCAT(
+  IFNULL(a.brg_jeniskaos, ''), " ",
+  IFNULL(a.brg_tipe, ''), " ",
+  IFNULL(a.brg_lengan, ''), " ",
+  IFNULL(a.brg_jeniskain, ''), " ",
+  IFNULL(a.brg_warna, '')
+))`;
+
+/**
+ * Helper internal untuk mengambil peta StokPareto & StokReal sekaligus
+ * hanya untuk daftar kode barang yang sudah terfilter/ter-limit.
+ */
+const getStockMap = async (
+  endDate,
+  itemKodes,
+  cabang = "ALL",
+  perBranch = false,
+) => {
+  if (!itemKodes || itemKodes.length === 0) return new Map();
+
+  const uniqueKodes = [...new Set(itemKodes)];
+  const placeholders = uniqueKodes.map(() => "?").join(",");
+
+  const params = [endDate, ...uniqueKodes];
+  let cabFilter = "";
+
+  if (!perBranch && cabang !== "ALL") {
+    cabFilter = "AND m.mst_cab = ?";
+    params.push(cabang);
+  } else if (perBranch) {
+    cabFilter =
+      "AND m.mst_cab IN (SELECT gdg_kode FROM tgudang WHERE gdg_dc = 0 OR gdg_kode IN ('KPR', 'KON'))";
+  }
+
+  const query = `
+    SELECT
+      ${perBranch ? "m.mst_cab AS Cab," : ""}
+      m.mst_brg_kode AS KODE,
+      IFNULL(SUM(CASE WHEN m.mst_tanggal <= ? THEN m.mst_stok_in - m.mst_stok_out ELSE 0 END), 0) AS StokPareto,
+      IFNULL(SUM(m.mst_stok_in - m.mst_stok_out), 0) AS StokReal
+    FROM tmasterstok m
+    WHERE m.mst_aktif = 'Y'
+      AND m.mst_brg_kode IN (${placeholders})
+      ${cabFilter}
+    GROUP BY ${perBranch ? "m.mst_cab," : ""} m.mst_brg_kode
+  `;
+
+  const [rows] = await pool.query(query, params);
+  const map = new Map();
+
+  for (const r of rows) {
+    const key = perBranch ? `${r.Cab}::${r.KODE}` : r.KODE;
+    map.set(key, {
+      StokPareto: Number(r.StokPareto || 0),
+      StokReal: Number(r.StokReal || 0),
+    });
+  }
+
+  return map;
+};
 
 /**
  * Mengambil data Laporan Pareto Barang Terjual.
- * Query ini adalah optimasi dari alur multi-langkah di Delphi.
  */
 const getList = async (filters) => {
   const { startDate, endDate, cabang, kategori, limit, search, isExport } =
@@ -16,160 +75,205 @@ const getList = async (filters) => {
     return await getListPerCabang(filters);
   }
 
-  let params = [];
-  let subqueryCabFilter = "";
+  const params = [cabang === "ALL" ? "ALL" : cabang, startDate, endDate];
   let branchFilter = "";
   let categoryFilter = "";
   let searchFilter = "";
 
-  // 1. Parameter untuk Subquery Stok Pareto & Stok Real
-  params.push(endDate);
   if (cabang !== "ALL") {
-    subqueryCabFilter = "AND m.mst_cab = ?";
-    params.push(cabang); // Untuk Stok Pareto
-    params.push(cabang); // Untuk Stok Real
-  }
-
-  // 2. Parameter untuk Tanggal Main Query
-  params.push(startDate, endDate);
-
-  // 3. Parameter untuk Filter Cabang Main Query
-  if (cabang !== "ALL") {
-    branchFilter = "AND LEFT(h.inv_nomor, 3) = ?";
+    branchFilter = "AND h.inv_nomor LIKE CONCAT(?, '%')";
     params.push(cabang);
   }
 
-  // 4. Parameter untuk Kategori
-  if (kategori !== "ALL") {
+  if (kategori && kategori !== "ALL") {
     categoryFilter = "AND a.brg_ktgp = ?";
     params.push(kategori);
   }
 
-  // 5. Parameter untuk Pencarian
   if (search) {
     const searchTerm = `%${search}%`;
     searchFilter = `
       AND (
-        a.brg_kode LIKE ? 
-        OR CONCAT(IFNULL(a.brg_jeniskaos,''), " ", IFNULL(a.brg_tipe,''), " ", IFNULL(a.brg_lengan,''), " ", IFNULL(a.brg_jeniskain,''), " ", IFNULL(a.brg_warna,'')) LIKE ?
+        a.brg_kode LIKE ?
+        OR ${NAMA_BARANG_EXPR} LIKE ?
       )
     `;
     params.push(searchTerm, searchTerm);
   }
 
-  // 6. Parameter untuk Limit
   params.push(parseInt(limit, 10) || 20);
 
-  const selectCab = cabang === "ALL" ? "'ALL'" : `'${cabang}'`;
+  // Tahap 1: Agregasi penjualan & ambil Top N terlebih dahulu tanpa menyentuh tmasterstok
+  const salesQuery = `
+    SELECT
+      ? AS Cab,
+      a.brg_kode AS KODE,
+      a.brg_ktgp AS KTGPRODUK,
+      a.brg_ktg AS KTGBRG,
+      ${NAMA_BARANG_EXPR} AS NAMA,
+
+      SUM(CASE WHEN d.invd_ukuran = 'XS' THEN d.invd_jumlah ELSE 0 END) AS XS,
+      SUM(CASE WHEN d.invd_ukuran = 'S' THEN d.invd_jumlah ELSE 0 END) AS S,
+      SUM(CASE WHEN d.invd_ukuran = 'M' THEN d.invd_jumlah ELSE 0 END) AS M,
+      SUM(CASE WHEN d.invd_ukuran = 'L' THEN d.invd_jumlah ELSE 0 END) AS L,
+      SUM(CASE WHEN d.invd_ukuran = 'XL' THEN d.invd_jumlah ELSE 0 END) AS XL,
+      SUM(CASE WHEN d.invd_ukuran = '2XL' THEN d.invd_jumlah ELSE 0 END) AS \`2XL\`,
+      SUM(CASE WHEN d.invd_ukuran = '3XL' THEN d.invd_jumlah ELSE 0 END) AS \`3XL\`,
+      SUM(CASE WHEN d.invd_ukuran = '4XL' THEN d.invd_jumlah ELSE 0 END) AS \`4XL\`,
+      SUM(CASE WHEN d.invd_ukuran = '5XL' THEN d.invd_jumlah ELSE 0 END) AS \`5XL\`,
+      SUM(CASE WHEN d.invd_ukuran = 'ALLSIZE' THEN d.invd_jumlah ELSE 0 END) AS ALLSIZE,
+      SUM(CASE WHEN d.invd_ukuran = 'OVERSIZE' THEN d.invd_jumlah ELSE 0 END) AS OVERSIZE,
+      SUM(CASE WHEN d.invd_ukuran = 'JUMBO' THEN d.invd_jumlah ELSE 0 END) AS JUMBO,
+
+      SUM(d.invd_jumlah) AS TOTAL,
+      SUM((IFNULL(d.invd_harga, 0) - IFNULL(d.invd_diskon, 0)) * IFNULL(d.invd_jumlah, 0)) AS NOMINAL_SALES
+    FROM tinv_hdr h
+    INNER JOIN tinv_dtl d ON d.invd_inv_nomor = h.inv_nomor
+    INNER JOIN tbarangdc a ON a.brg_kode = d.invd_kode
+    WHERE h.inv_sts_pro = 0
+      AND h.inv_tanggal BETWEEN ? AND ?
+      AND a.brg_logstok = 'Y'
+      AND a.brg_kode != '2500053'
+      ${branchFilter}
+      ${categoryFilter}
+      ${searchFilter}
+    GROUP BY
+      a.brg_kode,
+      a.brg_ktgp,
+      a.brg_ktg,
+      a.brg_jeniskaos,
+      a.brg_tipe,
+      a.brg_lengan,
+      a.brg_jeniskain,
+      a.brg_warna
+    ORDER BY TOTAL DESC
+    LIMIT ?
+  `;
+
+  const [salesRows] = await pool.query(salesQuery, params);
+  if (salesRows.length === 0) return [];
+
+  // Tahap 2: Ambil stok dalam 1 batch query khusus untuk Top N barang hasil di atas
+  const stockMap = await getStockMap(
+    endDate,
+    salesRows.map((r) => r.KODE),
+    cabang,
+    false,
+  );
+
+  return salesRows.map((row) => {
+    const stock = stockMap.get(row.KODE) || { StokPareto: 0, StokReal: 0 };
+    return {
+      ...row,
+      StokPareto: stock.StokPareto,
+      StokReal: stock.StokReal,
+    };
+  });
+};
+
+/**
+ * Mengambil data Top N gabungan per cabang dalam 2 query (menggantikan loop per cabang).
+ */
+const getListPerCabang = async (filters) => {
+  const { startDate, endDate, kategori, limit, search } = filters;
+  const finalLimit = parseInt(limit, 10) || 50;
+
+  const params = [startDate, endDate];
+  let categoryFilter = "";
+  let searchFilter = "";
+
+  if (kategori && kategori !== "ALL") {
+    categoryFilter = "AND a.brg_ktgp = ?";
+    params.push(kategori);
+  }
+
+  if (search) {
+    const searchTerm = `%${search}%`;
+    searchFilter = `
+      AND (
+        a.brg_kode LIKE ?
+        OR ${NAMA_BARANG_EXPR} LIKE ?
+      )
+    `;
+    params.push(searchTerm, searchTerm);
+  }
+
+  params.push(finalLimit);
 
   const query = `
     SELECT
-        ${selectCab} AS Cab,
-        x.KODE,
-        x.KTGPRODUK,
-        x.KTGBRG,
-        x.NAMA,
-        
-        SUM(CASE WHEN x.UKURAN = 'XS' THEN x.qty ELSE 0 END) AS XS,
-        SUM(CASE WHEN x.UKURAN = 'S' THEN x.qty ELSE 0 END) AS S,
-        SUM(CASE WHEN x.UKURAN = 'M' THEN x.qty ELSE 0 END) AS M,
-        SUM(CASE WHEN x.UKURAN = 'L' THEN x.qty ELSE 0 END) AS L,
-        SUM(CASE WHEN x.UKURAN = 'XL' THEN x.qty ELSE 0 END) AS XL,
-        SUM(CASE WHEN x.UKURAN = '2XL' THEN x.qty ELSE 0 END) AS \`2XL\`,
-        SUM(CASE WHEN x.UKURAN = '3XL' THEN x.qty ELSE 0 END) AS \`3XL\`,
-        SUM(CASE WHEN x.UKURAN = '4XL' THEN x.qty ELSE 0 END) AS \`4XL\`,
-        SUM(CASE WHEN x.UKURAN = '5XL' THEN x.qty ELSE 0 END) AS \`5XL\`,
-        SUM(CASE WHEN x.UKURAN = 'ALLSIZE' THEN x.qty ELSE 0 END) AS ALLSIZE,
-        SUM(CASE WHEN x.UKURAN = 'OVERSIZE' THEN x.qty ELSE 0 END) AS OVERSIZE,
-        SUM(CASE WHEN x.UKURAN = 'JUMBO' THEN x.qty ELSE 0 END) AS JUMBO,
-        
-        SUM(x.qty) AS TOTAL,
-        
-        -- Kita jumlahkan field yang sudah digodok matang di Subquery bawah
-        SUM(x.netto_baris) AS NOMINAL_SALES,
+      g.gdg_kode AS Cab,
+      a.brg_kode AS KODE,
+      a.brg_ktgp AS KTGPRODUK,
+      a.brg_ktg AS KTGBRG,
+      ${NAMA_BARANG_EXPR} AS NAMA,
 
-        IFNULL((
-            SELECT SUM(m.mst_stok_in - m.mst_stok_out) 
-            FROM tmasterstok m 
-            WHERE m.mst_aktif="Y" AND m.mst_brg_kode = x.KODE 
-              AND m.mst_tanggal <= ? 
-              ${subqueryCabFilter}
-        ), 0) AS StokPareto,
+      SUM(CASE WHEN d.invd_ukuran = 'XS' THEN d.invd_jumlah ELSE 0 END) AS XS,
+      SUM(CASE WHEN d.invd_ukuran = 'S' THEN d.invd_jumlah ELSE 0 END) AS S,
+      SUM(CASE WHEN d.invd_ukuran = 'M' THEN d.invd_jumlah ELSE 0 END) AS M,
+      SUM(CASE WHEN d.invd_ukuran = 'L' THEN d.invd_jumlah ELSE 0 END) AS L,
+      SUM(CASE WHEN d.invd_ukuran = 'XL' THEN d.invd_jumlah ELSE 0 END) AS XL,
+      SUM(CASE WHEN d.invd_ukuran = '2XL' THEN d.invd_jumlah ELSE 0 END) AS \`2XL\`,
+      SUM(CASE WHEN d.invd_ukuran = '3XL' THEN d.invd_jumlah ELSE 0 END) AS \`3XL\`,
+      SUM(CASE WHEN d.invd_ukuran = '4XL' THEN d.invd_jumlah ELSE 0 END) AS \`4XL\`,
+      SUM(CASE WHEN d.invd_ukuran = '5XL' THEN d.invd_jumlah ELSE 0 END) AS \`5XL\`,
+      SUM(CASE WHEN d.invd_ukuran = 'ALLSIZE' THEN d.invd_jumlah ELSE 0 END) AS ALLSIZE,
+      SUM(CASE WHEN d.invd_ukuran = 'OVERSIZE' THEN d.invd_jumlah ELSE 0 END) AS OVERSIZE,
+      SUM(CASE WHEN d.invd_ukuran = 'JUMBO' THEN d.invd_jumlah ELSE 0 END) AS JUMBO,
 
-        IFNULL((
-            SELECT SUM(m.mst_stok_in - m.mst_stok_out) 
-            FROM tmasterstok m 
-            WHERE m.mst_aktif="Y" AND m.mst_brg_kode = x.KODE 
-              ${subqueryCabFilter}
-        ), 0) AS StokReal
-        
-    FROM (
-        -- [SUBQUERY] Menghitung angka secara akurat per baris transaksi
-        SELECT 
-            a.brg_kode AS KODE,
-            a.brg_ktgp AS KTGPRODUK,
-            a.brg_ktg AS KTGBRG,
-            TRIM(CONCAT(IFNULL(a.brg_jeniskaos,''), " ", IFNULL(a.brg_tipe,''), " ", IFNULL(a.brg_lengan,''), " ", IFNULL(a.brg_jeniskain,''), " ", IFNULL(a.brg_warna,''))) AS NAMA,
-            d.invd_ukuran AS UKURAN,
-            d.invd_jumlah AS qty,
-            -- Eksekusi perkaian Harga & Qty di sini secara absolut
-            ((IFNULL(d.invd_harga, 0) - IFNULL(d.invd_diskon, 0)) * IFNULL(d.invd_jumlah, 0)) AS netto_baris
-        FROM tinv_hdr h
-        INNER JOIN tinv_dtl d ON d.invd_inv_nomor = h.inv_nomor
-        INNER JOIN tbarangdc a ON a.brg_kode = d.invd_kode
-        WHERE h.inv_sts_pro = 0 
-          AND h.inv_tanggal BETWEEN ? AND ?
-          AND a.brg_logstok = "Y"
-          AND a.brg_kode != '2500053'
-          ${branchFilter}
-          ${categoryFilter}
-          ${searchFilter}
-    ) AS x
-    GROUP BY x.KODE, x.NAMA, x.KTGPRODUK, x.KTGBRG
+      SUM(d.invd_jumlah) AS TOTAL,
+      SUM((IFNULL(d.invd_harga, 0) - IFNULL(d.invd_diskon, 0)) * IFNULL(d.invd_jumlah, 0)) AS NOMINAL_SALES
+    FROM tinv_hdr h
+    INNER JOIN tgudang g
+      ON g.gdg_kode = LEFT(h.inv_nomor, 3)
+      AND (g.gdg_dc = 0 OR g.gdg_kode IN ('KPR', 'KON'))
+    INNER JOIN tinv_dtl d ON d.invd_inv_nomor = h.inv_nomor
+    INNER JOIN tbarangdc a ON a.brg_kode = d.invd_kode
+    WHERE h.inv_sts_pro = 0
+      AND h.inv_tanggal BETWEEN ? AND ?
+      AND a.brg_logstok = 'Y'
+      AND a.brg_kode != '2500053'
+      ${categoryFilter}
+      ${searchFilter}
+    GROUP BY
+      g.gdg_kode,
+      a.brg_kode,
+      a.brg_ktgp,
+      a.brg_ktg,
+      a.brg_jeniskaos,
+      a.brg_tipe,
+      a.brg_lengan,
+      a.brg_jeniskain,
+      a.brg_warna
     ORDER BY TOTAL DESC
     LIMIT ?
   `;
 
   const [rows] = await pool.query(query, params);
-  return rows;
-};
+  if (rows.length === 0) return [];
 
-const getListPerCabang = async (filters) => {
-  const { startDate, endDate, kategori, limit, search } = filters;
-
-  // Ambil semua cabang aktif
-  const [cabangRows] = await pool.query(
-    "SELECT gdg_kode FROM tgudang WHERE gdg_dc = 0 OR gdg_kode IN ('KPR', 'KON') ORDER BY gdg_kode",
+  const stockMap = await getStockMap(
+    endDate,
+    rows.map((r) => r.KODE),
+    "ALL",
+    true,
   );
 
-  const results = [];
-
-  for (const { gdg_kode } of cabangRows) {
-    const rows = await getList({
-      startDate,
-      endDate,
-      cabang: gdg_kode,
-      kategori,
-      limit: 99999, // ← ambil semua dulu, sort & limit di akhir
-      search,
-      isExport: false,
-    });
-
-    rows.forEach((r) => {
-      results.push({ ...r, Cab: gdg_kode });
-    });
-  }
-
-  // Sort by TOTAL DESC, lalu ambil sesuai limit
-  results.sort((a, b) => Number(b.TOTAL) - Number(a.TOTAL));
-
-  const finalLimit = parseInt(limit, 10) || 50;
-  return results.slice(0, finalLimit);
+  return rows.map((row) => {
+    const stock = stockMap.get(`${row.Cab}::${row.KODE}`) || {
+      StokPareto: 0,
+      StokReal: 0,
+    };
+    return {
+      ...row,
+      StokPareto: stock.StokPareto,
+      StokReal: stock.StokReal,
+    };
+  });
 };
 
 /**
  * Mengambil opsi cabang untuk filter Pareto.
- * Sesuai Delphi: Menampilkan semua cabang non-DC dan opsi "ALL".
  */
 const getCabangOptions = async (user) => {
   let query;
@@ -178,10 +282,10 @@ const getCabangOptions = async (user) => {
   if (user.cabang === "KDC") {
     query = `
       SELECT * FROM (
-        (SELECT gdg_kode AS kode, gdg_nama AS nama FROM tgudang WHERE gdg_dc = 0 OR gdg_kode IN ('KPR', 'KON') ORDER BY gdg_kode)
+        (SELECT gdg_kode AS kode, gdg_nama AS nama FROM tgudang WHERE gdg_dc = 0 OR gdg_kode IN ('KPR', 'KON'))
         UNION ALL
-        SELECT "ALL" AS kode, "SEMUA CABANG" AS nama
-      ) x ORDER BY kode;
+        SELECT 'ALL' AS kode, 'SEMUA CABANG' AS nama
+      ) x ORDER BY kode
     `;
   } else {
     query =
@@ -202,15 +306,12 @@ const getKategoriOptions = async () => {
 
 /**
  * Mengambil data khusus untuk kebutuhan Export Excel multi-sheet Per Cabang.
- * Mengambil Top N Gabungan (Unik), Breakdown penjualannya per cabang untuk sheet 1,
- * dan Top 10 barang terlaris per cabang untuk sheet tambahan.
  */
 const getDataForPerCabangExport = async (filters) => {
   const { startDate, endDate, kategori, search } = filters;
   const limit = parseInt(filters.limit, 10) || 50;
 
   // 1. Ambil Data Pareto Gabungan (Top N Barang Unik) untuk basis Sheet 1
-  // Gunakan fungsi getList asli dengan Cab='ALL'
   const combinedPareto = await getList({
     startDate,
     endDate,
@@ -221,104 +322,168 @@ const getDataForPerCabangExport = async (filters) => {
     isExport: false,
   });
 
-  if (combinedPareto.length === 0)
+  if (combinedPareto.length === 0) {
     return { sheet1Data: [], perBranchTopSheets: [] };
+  }
 
-  // Ambil list Kode Barang unik yang masuk Pareto
+  const combinedMap = new Map(combinedPareto.map((item) => [item.KODE, item]));
   const paretoItemKodes = combinedPareto.map((item) => item.KODE);
 
-  let paramsDetail = [startDate, endDate, ...paretoItemKodes];
+  const paramsDetail = [startDate, endDate, ...paretoItemKodes];
   let catFilter = "";
-  if (kategori !== "ALL") {
+  if (kategori && kategori !== "ALL") {
     catFilter = "AND a.brg_ktgp = ?";
     paramsDetail.push(kategori);
   }
 
-  // 2. Ambil DETAIL Penjualan per Cabang HANYA untuk barang-barang yang masuk combinedPareto
-  // Ini untuk breakdown Sheet 1
+  // 2. Breakdown Penjualan per Cabang HANYA untuk barang yang masuk combinedPareto
   const queryBreakdown = `
     SELECT
-        LEFT(x.inv_nomor, 3) AS Cab,
-        x.KODE,
-        x.KTGPRODUK,
-        x.NAMA,
-        SUM(x.qty) AS QTY_CABANG,
-        SUM(x.netto_baris) AS NOMINAL_CABANG
-    FROM (
-        SELECT 
-            h.inv_nomor,
-            d.invd_kode AS KODE,
-            a.brg_ktgp AS KTGPRODUK,
-            TRIM(CONCAT(IFNULL(a.brg_jeniskaos,''), " ", IFNULL(a.brg_tipe,''), " ", IFNULL(a.brg_lengan,''), " ", IFNULL(a.brg_jeniskain,''), " ", IFNULL(a.brg_warna,''))) AS NAMA,
-            d.invd_jumlah AS qty,
-            ((IFNULL(d.invd_harga, 0) - IFNULL(d.invd_diskon, 0)) * IFNULL(d.invd_jumlah, 0)) AS netto_baris
-        FROM tinv_hdr h
-        INNER JOIN tinv_dtl d ON d.invd_inv_nomor = h.inv_nomor
-        INNER JOIN tbarangdc a ON a.brg_kode = d.invd_kode
-        WHERE h.inv_sts_pro = 0 
-          AND h.inv_tanggal BETWEEN ? AND ?
-          AND d.invd_kode IN (${paretoItemKodes.map(() => "?").join(",")}) -- Filter barang unik
-          AND a.brg_logstok = "Y"
-          AND a.brg_kode != '2500053'
-          ${catFilter}
-    ) AS x
-    GROUP BY Cab, x.KODE, x.NAMA, x.KTGPRODUK
+      LEFT(h.inv_nomor, 3) AS Cab,
+      d.invd_kode AS KODE,
+      a.brg_ktgp AS KTGPRODUK,
+      ${NAMA_BARANG_EXPR} AS NAMA,
+      SUM(d.invd_jumlah) AS TOTAL,
+      SUM((IFNULL(d.invd_harga, 0) - IFNULL(d.invd_diskon, 0)) * IFNULL(d.invd_jumlah, 0)) AS NOMINAL_SALES
+    FROM tinv_hdr h
+    INNER JOIN tinv_dtl d ON d.invd_inv_nomor = h.inv_nomor
+    INNER JOIN tbarangdc a ON a.brg_kode = d.invd_kode
+    WHERE h.inv_sts_pro = 0
+      AND h.inv_tanggal BETWEEN ? AND ?
+      AND d.invd_kode IN (${paretoItemKodes.map(() => "?").join(",")})
+      AND a.brg_logstok = 'Y'
+      AND a.brg_kode != '2500053'
+      ${catFilter}
+    GROUP BY
+      Cab,
+      d.invd_kode,
+      a.brg_ktgp,
+      a.brg_jeniskaos,
+      a.brg_tipe,
+      a.brg_lengan,
+      a.brg_jeniskain,
+      a.brg_warna
+    ORDER BY Cab ASC, TOTAL DESC
   `;
 
   const [breakdownRows] = await pool.query(queryBreakdown, paramsDetail);
 
-  // Map hasil combinedPareto dengan breakdown per cabang untuk Sheet 1
-  const sheet1Data = [];
-  breakdownRows.forEach((bd) => {
-    // Cari stok pareto & real dari combined data (data total barang unik)
-    const totalData = combinedPareto.find((cp) => cp.KODE === bd.KODE);
-    sheet1Data.push({
+  const sheet1Data = breakdownRows.map((bd) => {
+    const totalData = combinedMap.get(bd.KODE);
+    return {
       Cab: bd.Cab,
       KODE: bd.KODE,
       KTGPRODUK: bd.KTGPRODUK,
       NAMA: bd.NAMA,
-      TOTAL: bd.QTY_CABANG, // Qty terjual di cabang ini
-      NOMINAL_SALES: bd.NOMINAL_CABANG, // Nominal di cabang ini
-      StokPareto: totalData ? totalData.StokPareto : 0, // Stok total global
-      StokReal: totalData ? totalData.StokReal : 0, // Stok total real global
-    });
-  });
-  // Sort Sheet 1: Cabang (ASC), lalu Qty (DESC)
-  sheet1Data.sort((a, b) => {
-    if (a.Cab !== b.Cab) return a.Cab.localeCompare(b.Cab);
-    return Number(b.TOTAL) - Number(a.TOTAL);
+      TOTAL: bd.TOTAL,
+      NOMINAL_SALES: bd.NOMINAL_SALES,
+      StokPareto: totalData ? totalData.StokPareto : 0,
+      StokReal: totalData ? totalData.StokReal : 0,
+    };
   });
 
-  // 3. Ambil Data TOP 20 Barang Terlaris Masing-Masing Cabang (Untuk Sheet Tambahan)
-  // Ambil opsi cabang DC=0 (bukan DC)
-  const [cabangRows] = await pool.query(
-    "SELECT gdg_kode AS kode, gdg_nama AS nama FROM tgudang WHERE gdg_dc = 0 OR gdg_kode IN ('KPR', 'KON') ORDER BY gdg_kode",
-  );
-
-  const perBranchTopSheets = [];
-
-  for (const branch of cabangRows) {
-    // Panggil getList asli untuk cabang spesifik, limit Top 20
-    const topItems = await getList({
-      startDate,
-      endDate,
-      cabang: branch.kode,
-      kategori,
-      limit: 20, // Ambil Top 20 per cabang
-      search: "", // Kosongkan search agar murni terlaris
-      isExport: false,
-    });
-
-    if (topItems.length > 0) {
-      perBranchTopSheets.push({
-        kode_cabang: branch.kode,
-        nama_cabang: branch.nama,
-        data: topItems,
-      });
-    }
+  // 3. Ambil Data TOP 20 Barang Terlaris Masing-Masing Cabang sekaligus dalam 1 query
+  const topPerBranchParams = [startDate, endDate];
+  let topCatFilter = "";
+  if (kategori && kategori !== "ALL") {
+    topCatFilter = "AND a.brg_ktgp = ?";
+    topPerBranchParams.push(kategori);
   }
 
-  return { sheet1Data, perBranchTopSheets };
+  const queryTopPerBranch = `
+    WITH BranchSales AS (
+      SELECT
+        g.gdg_kode AS Cab,
+        g.gdg_nama AS nama_cabang,
+        a.brg_kode AS KODE,
+        a.brg_ktgp AS KTGPRODUK,
+        a.brg_ktg AS KTGBRG,
+        ${NAMA_BARANG_EXPR} AS NAMA,
+
+        SUM(CASE WHEN d.invd_ukuran = 'XS' THEN d.invd_jumlah ELSE 0 END) AS XS,
+        SUM(CASE WHEN d.invd_ukuran = 'S' THEN d.invd_jumlah ELSE 0 END) AS S,
+        SUM(CASE WHEN d.invd_ukuran = 'M' THEN d.invd_jumlah ELSE 0 END) AS M,
+        SUM(CASE WHEN d.invd_ukuran = 'L' THEN d.invd_jumlah ELSE 0 END) AS L,
+        SUM(CASE WHEN d.invd_ukuran = 'XL' THEN d.invd_jumlah ELSE 0 END) AS XL,
+        SUM(CASE WHEN d.invd_ukuran = '2XL' THEN d.invd_jumlah ELSE 0 END) AS \`2XL\`,
+        SUM(CASE WHEN d.invd_ukuran = '3XL' THEN d.invd_jumlah ELSE 0 END) AS \`3XL\`,
+        SUM(CASE WHEN d.invd_ukuran = '4XL' THEN d.invd_jumlah ELSE 0 END) AS \`4XL\`,
+        SUM(CASE WHEN d.invd_ukuran = '5XL' THEN d.invd_jumlah ELSE 0 END) AS \`5XL\`,
+        SUM(CASE WHEN d.invd_ukuran = 'ALLSIZE' THEN d.invd_jumlah ELSE 0 END) AS ALLSIZE,
+        SUM(CASE WHEN d.invd_ukuran = 'OVERSIZE' THEN d.invd_jumlah ELSE 0 END) AS OVERSIZE,
+        SUM(CASE WHEN d.invd_ukuran = 'JUMBO' THEN d.invd_jumlah ELSE 0 END) AS JUMBO,
+
+        SUM(d.invd_jumlah) AS TOTAL,
+        SUM((IFNULL(d.invd_harga, 0) - IFNULL(d.invd_diskon, 0)) * IFNULL(d.invd_jumlah, 0)) AS NOMINAL_SALES,
+        ROW_NUMBER() OVER (PARTITION BY g.gdg_kode ORDER BY SUM(d.invd_jumlah) DESC) AS rn
+      FROM tinv_hdr h
+      INNER JOIN tgudang g
+        ON g.gdg_kode = LEFT(h.inv_nomor, 3)
+        AND (g.gdg_dc = 0 OR g.gdg_kode IN ('KPR', 'KON'))
+      INNER JOIN tinv_dtl d ON d.invd_inv_nomor = h.inv_nomor
+      INNER JOIN tbarangdc a ON a.brg_kode = d.invd_kode
+      WHERE h.inv_sts_pro = 0
+        AND h.inv_tanggal BETWEEN ? AND ?
+        AND a.brg_logstok = 'Y'
+        AND a.brg_kode != '2500053'
+        ${topCatFilter}
+      GROUP BY
+        g.gdg_kode,
+        g.gdg_nama,
+        a.brg_kode,
+        a.brg_ktgp,
+        a.brg_ktg,
+        a.brg_jeniskaos,
+        a.brg_tipe,
+        a.brg_lengan,
+        a.brg_jeniskain,
+        a.brg_warna
+    )
+    SELECT *
+    FROM BranchSales
+    WHERE rn <= 20
+    ORDER BY Cab ASC, TOTAL DESC
+  `;
+
+  const [topPerBranchRows] = await pool.query(
+    queryTopPerBranch,
+    topPerBranchParams,
+  );
+
+  const branchStockMap = await getStockMap(
+    endDate,
+    topPerBranchRows.map((r) => r.KODE),
+    "ALL",
+    true,
+  );
+
+  const branchGroupMap = new Map();
+  for (const row of topPerBranchRows) {
+    const { nama_cabang, rn, ...itemFields } = row;
+    const stock = branchStockMap.get(`${row.Cab}::${row.KODE}`) || {
+      StokPareto: 0,
+      StokReal: 0,
+    };
+
+    if (!branchGroupMap.has(row.Cab)) {
+      branchGroupMap.set(row.Cab, {
+        kode_cabang: row.Cab,
+        nama_cabang,
+        data: [],
+      });
+    }
+
+    branchGroupMap.get(row.Cab).data.push({
+      ...itemFields,
+      StokPareto: stock.StokPareto,
+      StokReal: stock.StokReal,
+    });
+  }
+
+  return {
+    sheet1Data,
+    perBranchTopSheets: Array.from(branchGroupMap.values()),
+  };
 };
 
 module.exports = {
