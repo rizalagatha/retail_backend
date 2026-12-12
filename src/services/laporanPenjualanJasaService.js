@@ -143,17 +143,28 @@ const susunKelompok = (kelompok, perJenis, perKelompok) => {
   };
 };
 
+const calcPersen = (nilai, pembagi) =>
+  pembagi > 0 ? Math.round((nilai / pembagi) * 1000) / 10 : 0;
+
 const getRekap = async (filters, user) => {
   const { startDate, endDate } = filters;
   validatePeriode(startDate, endDate);
   const cabang = resolveCabang(user, filters.cabang);
   const { where, params } = buildScope(filters, cabang);
 
+  // Scope total omset keseluruhan (periode & cabang sama, seluruh item)
+  const omsetParams = [startDate, endDate];
+  let omsetCabangCond = "AND LEFT(h.inv_nomor, 3) <> 'KDC'";
+  if (cabang !== "ALL") {
+    omsetCabangCond = "AND LEFT(h.inv_nomor, 3) = ?";
+    omsetParams.push(cabang);
+  }
+
   const dasar = `FROM tinv_hdr h
     JOIN tinv_dtl d ON d.invd_inv_nomor = h.inv_nomor
     WHERE ${where}`;
 
-  const [[perJenis], [perKelompok]] = await Promise.all([
+  const [[perJenis], [perKelompok], [[omsetRow]]] = await Promise.all([
     pool.query(
       `SELECT ${KELOMPOK_SQL} AS kelompok,
               ${JENIS_SQL} AS jenis_kode,
@@ -171,11 +182,29 @@ const getRekap = async (filters, user) => {
        GROUP BY kelompok`,
       params,
     ),
+    pool.query(
+      `SELECT COALESCE(SUM(${NILAI_SQL}), 0) AS totalOmset
+       FROM tinv_hdr h
+       JOIN tinv_dtl d ON d.invd_inv_nomor = h.inv_nomor
+       WHERE h.inv_sts_pro = 0
+         AND h.inv_tanggal BETWEEN ? AND ?
+         AND d.invd_jumlah > 0
+         ${omsetCabangCond}`,
+      omsetParams,
+    ),
   ]);
+
+  const totalOmset = Math.round(Number(omsetRow?.totalOmset || 0));
 
   const jasaSo = susunKelompok("JASA_SO", perJenis, perKelompok);
   const jasaDesign = susunKelompok("JASA_DESIGN", perJenis, perKelompok);
   const secondary = susunKelompok("SECONDARY", perJenis, perKelompok);
+
+  jasaSo.total.persenOmset = calcPersen(jasaSo.total.nilai, totalOmset);
+  jasaDesign.total.persenOmset = calcPersen(jasaDesign.total.nilai, totalOmset);
+  secondary.total.persenOmset = calcPersen(secondary.total.nilai, totalOmset);
+
+  const totalNilaiJasa = jasaSo.total.nilai + jasaDesign.total.nilai;
 
   return {
     periode: { startDate, endDate },
@@ -183,7 +212,10 @@ const getRekap = async (filters, user) => {
     jasaSo,
     jasaDesign,
     secondary,
-    totalNilaiJasa: jasaSo.total.nilai + jasaDesign.total.nilai,
+    totalNilaiJasa,
+    totalOmset,
+    persenJasaDariOmset: calcPersen(totalNilaiJasa, totalOmset),
+    persenSecondaryDariOmset: calcPersen(secondary.total.nilai, totalOmset),
   };
 };
 

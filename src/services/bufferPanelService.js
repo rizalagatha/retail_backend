@@ -10,21 +10,9 @@ const BUFFER_TABLE = {
   "3XL": { small: 5, medium: 10, large: 15, xlarge: 20 },
 };
 
-// Kode virtual untuk simulasi toko baru — TIDAK ADA di tgudang,
-// murni untuk preview prediksi buffer sebelum toko fisiknya dibuka.
 const VIRTUAL_NEW_STORE_KODE = "TOKO_BARU";
-
-// Toko dengan mix barang yang beda total dari toko reguler lain —
-// dikecualikan sepenuhnya dari panel buffer (tidak muncul di dropdown,
-// tidak ikut dihitung/ditimpa oleh cron bulanan).
 const EXCLUDED_BUFFER_CABANG = ["KF1", "SL1"];
 
-// [BARU] Nama barang yang TETAP di-nolkan buffernya kalau stok toko 0 —
-// ini bahan pendukung/consumable, bukan barang jadi/kaos, jadi tidak
-// relevan dipaksa punya buffer walau kategorinya REGULER. Dicocokkan
-// via substring nama (bukan kode persis), supaya tetap match meski ada
-// variasi kode untuk STICKER DTF / STICKER DTF PREMIUM yang belum
-// terdaftar eksplisit.
 const REGULER_ZERO_ON_NOSTOK_NAMA = [
   "EMBLEM BORDIR",
   "DTF METERAN",
@@ -32,9 +20,6 @@ const REGULER_ZERO_ON_NOSTOK_NAMA = [
   "STICKER DTF",
 ];
 
-// [BARU] Daftar toko reguler — dipakai untuk aturan khusus "barang reszo"
-// (kode full angka seperti 2400016) yang TIDAK BOLEH dipasangi buffer
-// sama sekali di toko-toko ini, meskipun brg_ktgp = REGULER.
 const REGULER_STORE_LIST = [
   "K01",
   "K02",
@@ -49,10 +34,10 @@ const REGULER_STORE_LIST = [
   "K12",
 ];
 
-// Deteksi kode barang RESZO (kode full angka, mis. "2400016", "2400021")
+const EXCLUDED_KODES_VIRTUAL_CABANG = ["2600050", "2600019"];
+
 const isReszoKode = (kode) => /^\d+$/.test(kode);
 
-// Fallback ukuran yang tidak ada di tabel → small
 const getBufferValue = (ukuran, kategoriSales) => {
   const row = BUFFER_TABLE[ukuran] ?? {
     small: 5,
@@ -63,13 +48,45 @@ const getBufferValue = (ukuran, kategoriSales) => {
   return row[kategoriSales] ?? row.small;
 };
 
-// Threshold avg/bulan → kategori
 const getSalesCategory = (avgPerBulan) => {
   if (avgPerBulan <= 0) return "small";
   if (avgPerBulan < 10) return "small";
   if (avgPerBulan < 15) return "medium";
   if (avgPerBulan < 20) return "large";
   return "xlarge";
+};
+
+// ── Helper Bulk Update KDC (menggantikan N+1 query UPDATE) ──
+const bulkUpdateBufferKdc = async (connection, itemsArray, batchSize = 500) => {
+  for (let i = 0; i < itemsArray.length; i += batchSize) {
+    const batch = itemsArray.slice(i, i + batchSize);
+    const minCases = [];
+    const maxCases = [];
+    const wherePairs = [];
+    const params = [];
+
+    for (const item of batch) {
+      minCases.push("WHEN brgd_kode = ? AND brgd_ukuran = ? THEN ?");
+      params.push(item.kode, item.ukuran, item.min);
+    }
+    for (const item of batch) {
+      maxCases.push("WHEN brgd_kode = ? AND brgd_ukuran = ? THEN ?");
+      params.push(item.kode, item.ukuran, item.max);
+    }
+    for (const item of batch) {
+      wherePairs.push("(?, ?)");
+      params.push(item.kode, item.ukuran);
+    }
+
+    const sql = `
+      UPDATE tbarangdc_dtl
+      SET
+        brgd_mindc = CASE ${minCases.join(" ")} ELSE brgd_mindc END,
+        brgd_maxdc = CASE ${maxCases.join(" ")} ELSE brgd_maxdc END
+      WHERE (brgd_kode, brgd_ukuran) IN (${wherePairs.join(", ")})
+    `;
+    await connection.query(sql, params);
+  }
 };
 
 // ── Ambil Daftar Cabang untuk Buffer Panel ────────────────
@@ -84,9 +101,6 @@ const getCabangList = async () => {
     EXCLUDED_BUFFER_CABANG,
   );
 
-  // [BARU] Tambahkan opsi Simulasi Toko Baru — BUKAN cabang asli di
-  // tgudang, murni untuk kebutuhan prediksi/persiapan buffer sebelum toko
-  // fisiknya dibuka.
   rows.push({
     kode: VIRTUAL_NEW_STORE_KODE,
     nama: "Simulasi Toko Baru",
@@ -95,96 +109,84 @@ const getCabangList = async () => {
   return rows;
 };
 
-// ── Ambil pareto per jenis ───────────────────────────────
-// Kembalikan Set kode barang yang masuk pareto
+// ── Ambil pareto per jenis (Paralel dengan Promise.all) ───
 const getParetoKodes = async (cabang) => {
   const now = new Date();
-  // Referensi pareto: 5 bulan dari bulan ini tahun lalu
   const startRef = new Date(now.getFullYear() - 1, now.getMonth(), 1);
   const endRef = new Date(now.getFullYear() - 1, now.getMonth() + 5, 0);
   const fmt = (d) => d.toISOString().slice(0, 10);
+  const startStr = fmt(startRef);
+  const endStr = fmt(endRef);
 
-  // ── Top 10 PENDEK COMBED 24S ────────────────────────
-  const [pendek] = await pool.query(
-    `
-    SELECT d.invd_kode AS kode, SUM(d.invd_jumlah) AS total
-    FROM tinv_dtl d
-    JOIN tinv_hdr h ON h.inv_nomor = d.invd_inv_nomor
-    JOIN tbarangdc a ON a.brg_kode = d.invd_kode
-    WHERE h.inv_tanggal BETWEEN ? AND ?
-      AND h.inv_cab = ?
-      AND UPPER(a.brg_lengan) LIKE '%PENDEK%'
-      AND UPPER(a.brg_jeniskain) LIKE '%COMBED 24S%'
-    GROUP BY d.invd_kode
-    ORDER BY total DESC
-    LIMIT 10
-  `,
-    [fmt(startRef), fmt(endRef), cabang],
-  );
-
-  // ── Top 10 PANJANG COMBED 24S ───────────────────────
-  const [panjang] = await pool.query(
-    `
-    SELECT d.invd_kode AS kode, SUM(d.invd_jumlah) AS total
-    FROM tinv_dtl d
-    JOIN tinv_hdr h ON h.inv_nomor = d.invd_inv_nomor
-    JOIN tbarangdc a ON a.brg_kode = d.invd_kode
-    WHERE h.inv_tanggal BETWEEN ? AND ?
-      AND h.inv_cab = ?
-      AND UPPER(a.brg_lengan) LIKE '%PANJANG%'
-      AND UPPER(a.brg_jeniskain) LIKE '%COMBED 24S%'
-    GROUP BY d.invd_kode
-    ORDER BY total DESC
-    LIMIT 10
-  `,
-    [fmt(startRef), fmt(endRef), cabang],
-  );
-
-  // ── Top 5 POLO/LACOS CVC ────────────────────────────
-  const [polo] = await pool.query(
-    `
-    SELECT d.invd_kode AS kode, SUM(d.invd_jumlah) AS total
-    FROM tinv_dtl d
-    JOIN tinv_hdr h ON h.inv_nomor = d.invd_inv_nomor
-    JOIN tbarangdc a ON a.brg_kode = d.invd_kode
-    WHERE h.inv_tanggal BETWEEN ? AND ?
-      AND h.inv_cab = ?
-      AND (
-        UPPER(a.brg_jeniskain) LIKE '%CVC%'
+  const [[pendek], [panjang], [polo]] = await Promise.all([
+    pool.query(
+      `
+      SELECT d.invd_kode AS kode, SUM(d.invd_jumlah) AS total
+      FROM tinv_dtl d
+      JOIN tinv_hdr h ON h.inv_nomor = d.invd_inv_nomor
+      JOIN tbarangdc a ON a.brg_kode = d.invd_kode
+      WHERE h.inv_tanggal BETWEEN ? AND ?
+        AND h.inv_cab = ?
+        AND UPPER(a.brg_lengan) LIKE '%PENDEK%'
+        AND UPPER(a.brg_jeniskain) LIKE '%COMBED 24S%'
+      GROUP BY d.invd_kode
+      ORDER BY total DESC
+      LIMIT 10
+      `,
+      [startStr, endStr, cabang],
+    ),
+    pool.query(
+      `
+      SELECT d.invd_kode AS kode, SUM(d.invd_jumlah) AS total
+      FROM tinv_dtl d
+      JOIN tinv_hdr h ON h.inv_nomor = d.invd_inv_nomor
+      JOIN tbarangdc a ON a.brg_kode = d.invd_kode
+      WHERE h.inv_tanggal BETWEEN ? AND ?
+        AND h.inv_cab = ?
+        AND UPPER(a.brg_lengan) LIKE '%PANJANG%'
+        AND UPPER(a.brg_jeniskain) LIKE '%COMBED 24S%'
+      GROUP BY d.invd_kode
+      ORDER BY total DESC
+      LIMIT 10
+      `,
+      [startStr, endStr, cabang],
+    ),
+    pool.query(
+      `
+      SELECT d.invd_kode AS kode, SUM(d.invd_jumlah) AS total
+      FROM tinv_dtl d
+      JOIN tinv_hdr h ON h.inv_nomor = d.invd_inv_nomor
+      JOIN tbarangdc a ON a.brg_kode = d.invd_kode
+      WHERE h.inv_tanggal BETWEEN ? AND ?
+        AND h.inv_cab = ?
         AND (
-          UPPER(a.brg_jeniskaos) LIKE '%POLO%'
-          OR UPPER(a.brg_jeniskain) LIKE '%LACOS%'
+          UPPER(a.brg_jeniskain) LIKE '%CVC%'
+          AND (
+            UPPER(a.brg_jeniskaos) LIKE '%POLO%'
+            OR UPPER(a.brg_jeniskain) LIKE '%LACOS%'
+          )
         )
-      )
-    GROUP BY d.invd_kode
-    ORDER BY total DESC
-    LIMIT 5
-  `,
-    [fmt(startRef), fmt(endRef), cabang],
-  );
-
-  const paretoSet = new Set([
-    ...pendek.map((r) => r.kode),
-    ...panjang.map((r) => r.kode),
-    ...polo.map((r) => r.kode),
+      GROUP BY d.invd_kode
+      ORDER BY total DESC
+      LIMIT 5
+      `,
+      [startStr, endStr, cabang],
+    ),
   ]);
 
+  const pendekSet = new Set(pendek.map((r) => r.kode));
+  const panjangSet = new Set(panjang.map((r) => r.kode));
+  const poloSet = new Set(polo.map((r) => r.kode));
+
   return {
-    paretoSet: new Set([
-      ...pendek.map((r) => r.kode),
-      ...panjang.map((r) => r.kode),
-      ...polo.map((r) => r.kode),
-    ]),
-    pendekSet: new Set(pendek.map((r) => r.kode)),
-    panjangSet: new Set(panjang.map((r) => r.kode)),
-    poloSet: new Set(polo.map((r) => r.kode)),
+    paretoSet: new Set([...pendekSet, ...panjangSet, ...poloSet]),
+    pendekSet,
+    panjangSet,
+    poloSet,
   };
 };
 
-// [BARU] Top 10 barang terlaris GLOBAL (gabungan SEMUA cabang, bukan per
-// toko seperti getParetoKodes) — dasar kategori "large" untuk simulasi
-// toko baru. Pakai periode referensi yang sama (5 bulan musiman tahun
-// lalu) supaya konsisten dengan logic pareto yang sudah ada.
+// ── Top 10 barang terlaris GLOBAL ─────────────────────────
 const getTop10GlobalPareto = async () => {
   const now = new Date();
   const startRef = new Date(now.getFullYear() - 1, now.getMonth(), 1);
@@ -202,7 +204,7 @@ const getTop10GlobalPareto = async () => {
     GROUP BY d.invd_kode
     ORDER BY total DESC
     LIMIT 10
-  `,
+    `,
     [fmt(startRef), fmt(endRef)],
   );
   return new Set(rows.map((r) => r.kode));
@@ -229,16 +231,68 @@ const getAvgSales = async (
       AND h.inv_cab = ?
       AND d.invd_kode IN (${placeholders})
     GROUP BY d.invd_kode, d.invd_ukuran
-  `,
+    `,
     [startDate, endDate, cabang, ...kodeList],
   );
 
   const result = {};
-  rows.forEach((r) => {
-    const key = `${r.kode}||${r.ukuran}`;
-    result[key] = Number(r.total_terjual) / jumlahBulan;
-  });
+  for (const r of rows) {
+    result[`${r.kode}||${r.ukuran}`] = Number(r.total_terjual) / jumlahBulan;
+  }
   return result;
+};
+
+// ── Helper: skip JOIN tmasterstok jika requireStock === false (KPR & TOKO_BARU) ──
+const getEligibleSkus = async (cabang, requireStock, excludeKodes = []) => {
+  let excludeFilter = "";
+  const params = [];
+
+  if (requireStock) {
+    params.push(cabang);
+  }
+  if (excludeKodes.length > 0) {
+    excludeFilter = `AND b.brgd_kode NOT IN (${excludeKodes.map(() => "?").join(",")})`;
+    params.push(...excludeKodes);
+  }
+
+  const stockJoin = requireStock
+    ? `LEFT JOIN (
+        SELECT mst_brg_kode, mst_ukuran, SUM(mst_stok_in - mst_stok_out) AS real_stok
+        FROM tmasterstok
+        WHERE mst_cab = ? AND mst_aktif = 'Y'
+        GROUP BY mst_brg_kode, mst_ukuran
+      ) st ON st.mst_brg_kode = b.brgd_kode AND st.mst_ukuran = b.brgd_ukuran`
+    : "";
+
+  const [skuRows] = await pool.query(
+    `
+    SELECT 
+      b.brgd_kode AS kode,
+      TRIM(REGEXP_REPLACE(
+        CONCAT(a.brg_jeniskaos,' ',a.brg_tipe,' ',a.brg_lengan,' ',a.brg_jeniskain,' ',a.brg_warna),
+        '\\\\s+', ' '
+      )) AS nama,
+      b.brgd_ukuran AS ukuran,
+      CASE 
+        WHEN a.brg_ktgp = 'REGULER' THEN 'reg'
+        WHEN a.brg_ktgp = 'SESIONAL' THEN 'sea'
+        WHEN a.brg_ktgp = 'PESANAN' THEN 'ord'
+        ELSE 'lainnya'
+      END AS kategori_produk,
+      ${requireStock ? "IFNULL(st.real_stok, 0)" : "0"} AS real_stok
+    FROM tbarangdc a
+    JOIN tbarangdc_dtl b ON a.brg_kode = b.brgd_kode
+    ${stockJoin}
+    WHERE a.brg_aktif = 0 AND a.brg_logstok = 'Y'
+      AND a.brg_ktgp = 'REGULER' 
+      AND b.brgd_ukuran NOT IN ('ALLSIZE', 'XS', '4XL', '5XL', '6XL', '7XL', '8XL', '9XL', '10XL', 'OVERSIZE', 'JUMBO') 
+      ${excludeFilter}
+    GROUP BY b.brgd_kode, b.brgd_ukuran
+    ORDER BY nama, b.brgd_ukuran
+    `,
+    params,
+  );
+  return skuRows;
 };
 
 // ── Main: getPreviewData ─────────────────────────────────
@@ -247,51 +301,39 @@ const getPreviewData = async (cabang, options = {}) => {
   const now = new Date();
 
   const curYear = now.getFullYear();
-  const curMonth = now.getMonth(); // 0-based
+  const curMonth = now.getMonth();
 
-  // === Periode normal: bulan ini s.d. +4 bulan, tahun lalu ===
   const normalStart = new Date(curYear - 1, curMonth, 1);
-  const normalEnd = new Date(curYear - 1, curMonth + 5, 0); // akhir bulan ke-5
+  const normalEnd = new Date(curYear - 1, curMonth + 5, 0);
 
-  // === Periode pareto: 5 bulan ke depan dari bulan ini, tahun lalu ===
-  // (sama dengan normal, bedanya ditambah 20%)
-  const paretoStart = normalStart;
-  const paretoEnd = normalEnd;
-
-  // === Periode fallback (toko baru / tanpa history tahun lalu): 5 bulan terakhir ===
-  const fallbackEnd = new Date(curYear, curMonth, 0); // akhir bulan lalu
-  const fallbackStart = new Date(curYear, curMonth - 5, 1); // 5 bulan ke belakang
+  const fallbackEnd = new Date(curYear, curMonth, 0);
+  const fallbackStart = new Date(curYear, curMonth - 5, 1);
 
   const fmt = (d) => d.toISOString().slice(0, 10);
+  const normalStartStr = fmt(normalStart);
+  const normalEndStr = fmt(normalEnd);
 
-  // Cek apakah cabang punya history penjualan tahun lalu
-  const [[histCheck]] = await pool.query(
-    `
-    SELECT COUNT(*) AS cnt
-    FROM tinv_hdr
-    WHERE inv_cab = ?
-      AND inv_tanggal BETWEEN ? AND ?
-  `,
-    [cabang, fmt(normalStart), fmt(normalEnd)],
-  );
+  // Gabungkan histCheck + newStoreCheck dalam 1 query, dan jalankan paralel
+  // dengan getEligibleSkus & getParetoKodes
+  const [[[historyStats]], skuRowsRaw, paretoData] = await Promise.all([
+    pool.query(
+      `
+      SELECT 
+        COUNT(*) AS total_cnt,
+        SUM(CASE WHEN inv_tanggal BETWEEN ? AND ? THEN 1 ELSE 0 END) AS last_year_cnt
+      FROM tinv_hdr
+      WHERE inv_cab = ?
+      `,
+      [normalStartStr, normalEndStr, cabang],
+    ),
+    getEligibleSkus(cabang, requireStock, excludeKodes),
+    getParetoKodes(cabang),
+  ]);
 
-  const hasLastYearHistory = histCheck.cnt > 0;
+  const isNewStore = Number(historyStats.total_cnt || 0) === 0;
+  const hasLastYearHistory = Number(historyStats.last_year_cnt || 0) > 0;
+  const { paretoSet, pendekSet, panjangSet, poloSet } = paretoData;
 
-  // Cek toko baru (tidak ada penjualan sama sekali)
-  const [[newStoreCheck]] = await pool.query(
-    `
-    SELECT COUNT(*) AS cnt FROM tinv_hdr WHERE inv_cab = ?
-  `,
-    [cabang],
-  );
-  const isNewStore = newStoreCheck.cnt === 0;
-
-  // Ambil semua SKU yang ada stok di cabang ini
-  const skuRowsRaw = await getEligibleSkus(cabang, requireStock, excludeKodes);
-
-  // [BARU] KPR & Simulasi Toko Baru: barang RESZO (kode full angka) TIDAK
-  // dihitung sama sekali — bukan barang jual/display normal, jadi tidak
-  // relevan sebagai demand di dua konteks ini.
   const isReszoExcludedCabang =
     cabang === "KPR" || cabang === VIRTUAL_NEW_STORE_KODE;
   const skuRows = isReszoExcludedCabang
@@ -300,59 +342,21 @@ const getPreviewData = async (cabang, options = {}) => {
 
   const allKodes = [...new Set(skuRows.map((r) => r.kode))];
 
-  // Ambil pareto
-  const { paretoSet, pendekSet, panjangSet, poloSet } =
-    await getParetoKodes(cabang);
-
-  // Ambil avg penjualan sesuai kondisi
+  // Ambil avg penjualan 1 kali saja (paretoStart === normalStart sehingga
+  // tidak perlu query ulang untuk paretoAvgMap, cukup * 1.2 dari avgMap)
   let avgMap = {};
-
-  if (isNewStore) {
-    // Toko baru: semua small, avgMap kosong
-    avgMap = {};
-  } else if (!hasLastYearHistory) {
-    // Tidak ada history tahun lalu: pakai 5 bulan terakhir
-    avgMap = await getAvgSales(
-      cabang,
-      allKodes,
-      fmt(fallbackStart),
-      fmt(fallbackEnd),
-      5,
-    );
-  } else {
-    // Normal: pakai 5 bulan tahun lalu
-    avgMap = await getAvgSales(
-      cabang,
-      allKodes,
-      fmt(normalStart),
-      fmt(normalEnd),
-      5,
-    );
+  if (!isNewStore) {
+    const startDate = hasLastYearHistory ? normalStartStr : fmt(fallbackStart);
+    const endDate = hasLastYearHistory ? normalEndStr : fmt(fallbackEnd);
+    avgMap = await getAvgSales(cabang, allKodes, startDate, endDate, 5);
   }
 
-  // Untuk pareto: ambil data khusus (5 bulan ke depan tahun lalu + 20%)
-  // Hanya jika ada history tahun lalu
-  let paretoAvgMap = {};
-  if (!isNewStore && hasLastYearHistory && paretoSet.size > 0) {
-    const paretoKodes = [...paretoSet].filter((k) => allKodes.includes(k));
-    paretoAvgMap = await getAvgSales(
-      cabang,
-      paretoKodes,
-      fmt(paretoStart),
-      fmt(paretoEnd),
-      5,
-    );
+  const isRegulerStore = REGULER_STORE_LIST.includes(cabang);
 
-    // +20% diterapkan DI SINI — pastikan hanya sekali
-    Object.keys(paretoAvgMap).forEach((k) => {
-      paretoAvgMap[k] = paretoAvgMap[k] * 1.2;
-    });
-  }
-
-  // Rakit hasil akhir
   const result = skuRows.map((row) => {
     const key = `${row.kode}||${row.ukuran}`;
     const isPareto = paretoSet.has(row.kode);
+    const rawAvg = avgMap[key];
 
     let avgPerBulan = 0;
     let dataSource = "normal";
@@ -360,28 +364,24 @@ const getPreviewData = async (cabang, options = {}) => {
     if (isNewStore) {
       avgPerBulan = 0;
       dataSource = "toko_baru";
-    } else if (isPareto && paretoAvgMap[key] !== undefined) {
-      avgPerBulan = paretoAvgMap[key]; // sudah +20%
+    } else if (isPareto && hasLastYearHistory && rawAvg !== undefined) {
+      avgPerBulan = rawAvg * 1.2;
       dataSource = avgPerBulan >= 10 ? "pareto" : "pareto_small";
     } else {
-      avgPerBulan = avgMap[key] ?? 0;
+      avgPerBulan = rawAvg ?? 0;
       dataSource = hasLastYearHistory ? "tahun_lalu" : "fallback_5bln";
     }
 
-    // ── Buffer berbeda untuk pareto vs non-pareto ──────
     let salesKategori = null;
     let bufferValue = 0;
 
     if (isPareto) {
       if (avgPerBulan >= 10) {
-        // Buffer = avg/bulan + 20%, dibulatkan ke atas
         bufferValue = Math.ceil(avgPerBulan);
-        salesKategori = null; // tidak pakai kategori tabel
+        salesKategori = null;
       } else {
-        // Ukuran ini penjualannya kecil → tetap pakai tabel, masuk small
         salesKategori = "small";
         bufferValue = getBufferValue(row.ukuran, "small");
-        // Tandai tetap pareto di pareto_group, tapi sales_kategori diisi
       }
     } else {
       salesKategori = getSalesCategory(avgPerBulan);
@@ -392,11 +392,6 @@ const getPreviewData = async (cabang, options = {}) => {
       bufferValue = Math.round(bufferValue * 0.5);
     }
 
-    // [UBAH] Sebelumnya SEMUA item dengan stok toko 0 selalu dinolkan
-    // buffernya. Sekarang: buffer TETAP terpasang meski stok 0 — KECUALI
-    // untuk barang pendukung tertentu (EMBLEM BORDIR, DTF METERAN,
-    // STICKER DTF, STICKER DTF PREMIUM) yang memang tidak relevan dipaksa
-    // punya buffer per toko.
     const isStockZeroExemptItem = REGULER_ZERO_ON_NOSTOK_NAMA.some((n) =>
       (row.nama || "").toUpperCase().includes(n),
     );
@@ -405,11 +400,7 @@ const getPreviewData = async (cabang, options = {}) => {
       bufferValue = 0;
     }
 
-    // [BARU] Barang RESZO — kode barang berupa angka murni (mis. "2400016")
-    // TIDAK BOLEH dipasangi buffer di toko-toko reguler (K01–K12), meskipun
-    // brg_ktgp-nya REGULER. Barang jenis ini bukan barang display/jual
-    // normal per toko.
-    if (REGULER_STORE_LIST.includes(cabang) && isReszoKode(row.kode)) {
+    if (isRegulerStore && isReszoKode(row.kode)) {
       bufferValue = 0;
     }
 
@@ -440,126 +431,203 @@ const getPreviewData = async (cabang, options = {}) => {
   return result;
 };
 
-// Kode barang yang DIKECUALIKAN dari perhitungan buffer KPR &
-// Simulasi Toko Baru — DTF METERAN & EMBLEM BORDIR bukan barang jadi/kaos,
-// tidak relevan sebagai demand di konteks toko murni penjualan/simulasi.
-const EXCLUDED_KODES_VIRTUAL_CABANG = ["2600050", "2600019"];
-
-// KDC version — 1x lipat dari jumlah semua buffer toko (KPR & Simulasi Toko Baru ikut dihitung)
+// ── KDC version dengan pre-aggregated STBJ & timing log ──
 const getPreviewDataKDC = async (
   kprDataOverride = null,
   newStoreDataOverride = null,
 ) => {
-  // 1. Ambil demand KPR
-  let kprData = kprDataOverride;
-  if (kprData === null) {
+  const fetchKpr = async () => {
+    if (kprDataOverride !== null) return kprDataOverride;
+    const t0 = Date.now();
     try {
-      console.log("[BUFFER KDC] Mengambil demand KPR...");
-      kprData = await getPreviewData("KPR", {
+      const res = await getPreviewData("KPR", {
         requireStock: false,
         excludeKodes: EXCLUDED_KODES_VIRTUAL_CABANG,
       });
       console.log(
-        `[BUFFER KDC] Selesai ambil demand KPR: ${kprData.length} item.`,
+        `[BUFFER KDC] KPR selesai: ${Date.now() - t0}ms (${res.length} item)`,
       );
+      return res;
     } catch (error) {
       console.error("[BUFFER KDC] Gagal ambil data KPR:", error.message);
-      kprData = [];
+      return [];
     }
-  }
-  const kprMap = new Map();
-  kprData.forEach((item) => kprMap.set(`${item.kode}||${item.ukuran}`, item));
+  };
 
-  // 2. [BARU] Ambil demand Simulasi Toko Baru
-  let newStoreData = newStoreDataOverride;
-  if (newStoreData === null) {
+  const fetchNewStore = async () => {
+    if (newStoreDataOverride !== null) return newStoreDataOverride;
+    const t0 = Date.now();
     try {
-      console.log("[BUFFER KDC] Mengambil demand Simulasi Toko Baru...");
-      newStoreData = await getPreviewDataNewStore();
+      const res = await getPreviewDataNewStore();
       console.log(
-        `[BUFFER KDC] Selesai ambil demand Simulasi Toko Baru: ${newStoreData.length} item.`,
+        `[BUFFER KDC] TOKO_BARU selesai: ${Date.now() - t0}ms (${res.length} item)`,
       );
+      return res;
     } catch (error) {
       console.error(
         "[BUFFER KDC] Gagal ambil data Simulasi Toko Baru:",
         error.message,
       );
-      newStoreData = [];
+      return [];
     }
-  }
+  };
+
+  const fetchKdcMain = async () => {
+    const t0 = Date.now();
+
+    // 1. Jalankan query master barang, total buffer toko, stok KDC, PL open, dan daftar SPK aktif secara paralel
+    const [[baseRows], [d2Rows], [stokRows], [plRows], [openSpks]] =
+      await Promise.all([
+        pool.query(`
+          SELECT 
+            b.brgd_kode AS kode,
+            b.brgd_ukuran AS ukuran,
+            TRIM(CONCAT(a.brg_jeniskaos, " ", a.brg_tipe, " ", a.brg_lengan, " ", a.brg_jeniskain, " ", a.brg_warna)) AS nama,
+            CASE 
+              WHEN a.brg_ktgp = 'REGULER' THEN 'reg'
+              WHEN a.brg_ktgp = 'SESIONAL' THEN 'sea'
+              WHEN a.brg_ktgp = 'PESANAN' THEN 'ord'
+              ELSE 'lainnya'
+            END AS kategori
+          FROM tbarangdc a
+          JOIN tbarangdc_dtl b ON a.brg_kode = b.brgd_kode
+          WHERE a.brg_aktif = 0 
+            AND a.brg_logstok = 'Y'
+            AND a.brg_ktgp = 'REGULER'
+            AND UPPER(a.brg_warna) NOT LIKE '%STICKER%'
+            AND UPPER(a.brg_warna) NOT LIKE '%EMBLEM%'
+            AND b.brgd_ukuran NOT IN ('ALLSIZE', 'XS', '4XL', '5XL', '6XL', '7XL', '8XL', '9XL', '10XL', 'OVERSIZE', 'JUMBO') 
+          GROUP BY b.brgd_kode, b.brgd_ukuran
+          ORDER BY nama, b.brgd_ukuran
+        `),
+        pool.query(`
+          SELECT brgd_kode AS kode, brgd_ukuran AS ukuran,
+                 SUM(brgd_min) AS total_min, SUM(brgd_max) AS total_max
+          FROM tbarangdc_dtl2
+          GROUP BY brgd_kode, brgd_ukuran
+        `),
+        pool.query(`
+          SELECT mst_brg_kode AS kode, mst_ukuran AS ukuran,
+                 SUM(mst_stok_in - mst_stok_out) AS stok_kdc
+          FROM tmasterstok
+          WHERE mst_cab = 'KDC' AND mst_aktif = 'Y'
+          GROUP BY mst_brg_kode, mst_ukuran
+        `),
+        pool.query(`
+          SELECT pld.pld_kode AS kode, pld.pld_ukuran AS ukuran,
+                 SUM(pld.pld_jumlah) AS stok_pl_open
+          FROM tpacking_list_dtl pld
+          JOIN tpacking_list_hdr plh ON pld.pld_nomor = plh.pl_nomor
+          WHERE plh.pl_status = 'O'
+          GROUP BY pld.pld_kode, pld.pld_ukuran
+        `),
+        pool.query(`
+          SELECT spk_nomor
+          FROM kencanaprint.tspk
+          WHERE spk_aktif = 'Y'
+            AND spk_close = 0
+            AND spk_tanggal >= '2026-01-01'
+            AND user_create IN ('ADIN', 'LUTFI')
+        `),
+      ]);
+
+    // 2. Hitung SPK beredar HANYA untuk nomor SPK yang masih aktif (menghindari full scan tstbj_dtl)
+    const spkMap = new Map();
+    if (openSpks.length > 0) {
+      const spkNomors = openSpks.map((s) => s.spk_nomor);
+      const spkPlaceholders = spkNomors.map(() => "?").join(",");
+
+      const [[spkdRows], [stbjRows]] = await Promise.all([
+        pool.query(
+          `
+          SELECT spkd_nomor, spkd_kode, spkd_ukuran, SUM(spkd_qtyorder) AS qty_order
+          FROM kencanaprint.tspk_dc
+          WHERE spkd_nomor IN (${spkPlaceholders})
+          GROUP BY spkd_nomor, spkd_kode, spkd_ukuran
+          `,
+          spkNomors,
+        ),
+        pool.query(
+          `
+          SELECT stbjd_spk_nomor, stbjd_size, SUM(stbjd_jumlah) AS total_stbj
+          FROM kencanaprint.tstbj_dtl
+          WHERE stbjd_spk_nomor IN (${spkPlaceholders})
+          GROUP BY stbjd_spk_nomor, stbjd_size
+          `,
+          spkNomors,
+        ),
+      ]);
+
+      const stbjMap = new Map();
+      for (const s of stbjRows) {
+        stbjMap.set(
+          `${s.stbjd_spk_nomor}||${s.stbjd_size}`,
+          Number(s.total_stbj || 0),
+        );
+      }
+
+      for (const d of spkdRows) {
+        const sudahStbj = stbjMap.get(`${d.spkd_nomor}||${d.spkd_ukuran}`) || 0;
+        const sisa = Math.max(Number(d.qty_order || 0) - sudahStbj, 0);
+        if (sisa > 0) {
+          const itemKey = `${d.spkd_kode}||${d.spkd_ukuran}`;
+          spkMap.set(itemKey, (spkMap.get(itemKey) || 0) + sisa);
+        }
+      }
+    }
+
+    // 3. Gabungkan di memori
+    const d2Map = new Map(d2Rows.map((r) => [`${r.kode}||${r.ukuran}`, r]));
+    const stokMap = new Map(
+      stokRows.map((r) => [`${r.kode}||${r.ukuran}`, Number(r.stok_kdc || 0)]),
+    );
+    const plMap = new Map(
+      plRows.map((r) => [
+        `${r.kode}||${r.ukuran}`,
+        Number(r.stok_pl_open || 0),
+      ]),
+    );
+
+    const merged = baseRows.map((r) => {
+      const key = `${r.kode}||${r.ukuran}`;
+      const d2 = d2Map.get(key);
+      return {
+        kode: r.kode,
+        ukuran: r.ukuran,
+        nama: r.nama,
+        kategori: r.kategori,
+        total_min_toko: d2 ? Number(d2.total_min || 0) : 0,
+        total_max_toko: d2 ? Number(d2.total_max || 0) : 0,
+        real_stok: (stokMap.get(key) || 0) - (plMap.get(key) || 0),
+        spk_beredar: spkMap.get(key) || 0,
+      };
+    });
+
+    console.log(
+      `[BUFFER KDC] Query Utama KDC selesai: ${Date.now() - t0}ms (${merged.length} item)`,
+    );
+    return merged;
+  };
+
+  const [kprData, newStoreData, rows] = await Promise.all([
+    fetchKpr(),
+    fetchNewStore(),
+    fetchKdcMain(),
+  ]);
+
+  const kprMap = new Map();
+  kprData.forEach((item) => kprMap.set(`${item.kode}||${item.ukuran}`, item));
+
   const newStoreMap = new Map();
   newStoreData.forEach((item) =>
     newStoreMap.set(`${item.kode}||${item.ukuran}`, item),
   );
-
-  const [rows] = await pool.query(`
-    SELECT 
-      b.brgd_kode AS kode,
-      b.brgd_ukuran AS ukuran,
-      TRIM(CONCAT(a.brg_jeniskaos, " ", a.brg_tipe, " ", a.brg_lengan, " ", a.brg_jeniskain, " ", a.brg_warna)) AS nama,
-      CASE 
-        WHEN a.brg_ktgp = 'REGULER' THEN 'reg'
-        WHEN a.brg_ktgp = 'SESIONAL' THEN 'sea'
-        WHEN a.brg_ktgp = 'PESANAN' THEN 'ord'
-        ELSE 'lainnya'
-      END AS kategori,
-      IFNULL(SUM(d2.brgd_min), 0) AS total_min_toko,
-      IFNULL(SUM(d2.brgd_max), 0) AS total_max_toko,
-      IFNULL((
-        SELECT SUM(mst_stok_in - mst_stok_out)
-        FROM tmasterstok
-        WHERE mst_brg_kode = b.brgd_kode
-          AND mst_ukuran = b.brgd_ukuran
-          AND mst_cab = 'KDC'
-          AND mst_aktif = 'Y'
-      ), 0) - IFNULL((
-        SELECT SUM(pld.pld_jumlah)
-        FROM tpacking_list_dtl pld
-        JOIN tpacking_list_hdr plh ON pld.pld_nomor = plh.pl_nomor
-        WHERE pld.pld_kode = b.brgd_kode
-          AND pld.pld_ukuran = b.brgd_ukuran
-          AND plh.pl_status = 'O'
-      ), 0) AS real_stok,
-      IFNULL((
-        SELECT SUM(sub_spk.qty_sisa)
-        FROM (
-          SELECT 
-            spkd.spkd_kode, 
-            spkd.spkd_ukuran,
-            (spkd.spkd_qtyorder - IFNULL(SUM(stb.stbjd_jumlah), 0)) AS qty_sisa
-          FROM kencanaprint.tspk_dc spkd
-          JOIN kencanaprint.tspk spk ON spk.spk_nomor = spkd.spkd_nomor
-          LEFT JOIN kencanaprint.tstbj_dtl stb ON stb.stbjd_spk_nomor = spkd.spkd_nomor 
-                AND stb.stbjd_size = spkd.spkd_ukuran
-          WHERE spk.spk_aktif = 'Y' 
-            AND spk.spk_close = 0
-            AND YEAR(spk.spk_tanggal) >= 2026
-            AND spk.user_create IN ('ADIN', 'LUTFI')
-          GROUP BY spkd.spkd_nomor, spkd.spkd_ukuran
-          HAVING qty_sisa > 0
-        ) AS sub_spk
-        WHERE sub_spk.spkd_kode = b.brgd_kode
-          AND sub_spk.spkd_ukuran = b.brgd_ukuran
-      ), 0) AS spk_beredar
-    FROM tbarangdc a
-    JOIN tbarangdc_dtl b ON a.brg_kode = b.brgd_kode
-    LEFT JOIN tbarangdc_dtl2 d2 ON d2.brgd_kode = b.brgd_kode AND d2.brgd_ukuran = b.brgd_ukuran
-    WHERE a.brg_aktif = 0 
-      AND a.brg_logstok = 'Y'
-      AND a.brg_ktgp = 'REGULER'
-      AND UPPER(a.brg_warna) NOT LIKE '%STICKER%'
-      AND UPPER(a.brg_warna) NOT LIKE '%EMBLEM%'
-      AND b.brgd_ukuran NOT IN ('ALLSIZE', 'XS', '4XL', '5XL', '6XL', '7XL', '8XL', '9XL', '10XL', 'OVERSIZE', 'JUMBO') 
-    GROUP BY b.brgd_kode, b.brgd_ukuran
-    ORDER BY nama, b.brgd_ukuran
-  `);
 
   return rows.map((row) => {
     const key = `${row.kode}||${row.ukuran}`;
     const kpr = kprMap.get(key);
     const newStore = newStoreMap.get(key);
 
-    // [BARU] Tambahkan demand KPR & Toko Baru ke total
     const totalMinToko =
       Number(row.total_min_toko) +
       (kpr ? kpr.min : 0) +
@@ -569,7 +637,6 @@ const getPreviewDataKDC = async (
       (kpr ? kpr.max : 0) +
       (newStore ? newStore.max : 0);
 
-    // [UBAH] Pengali diubah menjadi 1 (1x lipat)
     const mindc = Math.ceil(totalMinToko * 1);
     const maxdc = Math.ceil(totalMaxToko * 1);
 
@@ -598,9 +665,7 @@ const getPeriodeOptions = async () => {
   return rows.map((r) => r.periode);
 };
 
-// ── Histori buffer TOKO untuk periode tertentu (snapshot beku, BUKAN
-// hitung ulang — real_stok null karena histori tidak menyimpan stok
-// aktual saat itu, hanya angka buffer yang disimpan cron) ──
+// ── Histori buffer TOKO untuk periode tertentu ─────────────
 const getHistoricalBufferToko = async (cabang, periode) => {
   const [rows] = await pool.query(
     `
@@ -614,7 +679,7 @@ const getHistoricalBufferToko = async (cabang, periode) => {
     LEFT JOIN tbarangdc a ON a.brg_kode = l.log_kode
     WHERE l.log_cabang = ? AND l.log_periode = ?
     ORDER BY nama, l.log_ukuran
-  `,
+    `,
     [cabang, periode],
   );
   return rows.map((r) => ({
@@ -635,7 +700,7 @@ const getHistoricalBufferToko = async (cabang, periode) => {
   }));
 };
 
-// ── Histori buffer KDC untuk periode tertentu ──
+// ── Histori buffer KDC untuk periode tertentu ──────────────
 const getHistoricalBufferKdc = async (periode) => {
   const [rows] = await pool.query(
     `
@@ -649,7 +714,7 @@ const getHistoricalBufferKdc = async (periode) => {
     LEFT JOIN tbarangdc a ON a.brg_kode = l.log_kode
     WHERE l.log_periode = ?
     ORDER BY nama, l.log_ukuran
-  `,
+    `,
     [periode],
   );
   return rows.map((r) => ({
@@ -665,14 +730,9 @@ const getHistoricalBufferKdc = async (periode) => {
   }));
 };
 
-// ── Dispatcher tunggal: pilih sumber data (live vs histori) sekaligus
-// tujuan cabang (toko reguler / KDC / KPR / Simulasi Toko Baru).
-// Dipakai bareng oleh endpoint preview biasa DAN export semua toko —
-// supaya 1 sumber kebenaran, tidak ada logic switch yang keduplikasi.
+// ── Dispatcher tunggal ─────────────────────────────────────
 const getPreviewForCabang = async (cabang, periode = null) => {
   if (periode) {
-    // Histori TIDAK TERSEDIA untuk KPR & Simulasi Toko Baru — keduanya
-    // memang tidak pernah disimpan ke tabel log oleh generateMonthlyLog.
     if (cabang === "KPR" || cabang === VIRTUAL_NEW_STORE_KODE) {
       return [];
     }
@@ -682,7 +742,6 @@ const getPreviewForCabang = async (cabang, periode = null) => {
     return await getHistoricalBufferToko(cabang, periode);
   }
 
-  // Live — perilaku existing, TIDAK BERUBAH
   if (cabang === "KDC") {
     return await getPreviewDataKDC();
   }
@@ -698,57 +757,101 @@ const getPreviewForCabang = async (cabang, periode = null) => {
   return await getPreviewData(cabang);
 };
 
-// ── Export All Store — gabungkan SEMUA cabang (termasuk KDC, KPR,
-// Simulasi Toko Baru) jadi 1 payload untuk export multi-sheet ──
+// ── Export All Store (Paralel & tanpa hitung ulang KPR/TOKO_BARU untuk KDC) ──
 const getAllCabangPreviewData = async (periode = null) => {
-  const cabangList = await getCabangList(); // sudah termasuk KDC, KPR, TOKO_BARU
-  const result = [];
+  const cabangList = await getCabangList();
 
-  for (const cab of cabangList) {
+  // Jika mode histori, jalankan semua cabang secara paralel
+  if (periode) {
+    return Promise.all(
+      cabangList.map(async (cab) => {
+        try {
+          const items = await getPreviewForCabang(cab.kode, periode);
+          return { kode_cabang: cab.kode, nama_cabang: cab.nama, items };
+        } catch (error) {
+          console.error(
+            `[EXPORT ALL] Gagal ambil data cabang ${cab.kode}:`,
+            error.message,
+          );
+          return {
+            kode_cabang: cab.kode,
+            nama_cabang: cab.nama,
+            items: [],
+            error: error.message,
+          };
+        }
+      }),
+    );
+  }
+
+  // Mode live: hitung non-KDC secara paralel terlebih dahulu, lalu reuse KPR & TOKO_BARU untuk KDC
+  const nonKdcCabangs = cabangList.filter((c) => c.kode !== "KDC");
+  const nonKdcResults = await Promise.all(
+    nonKdcCabangs.map(async (cab) => {
+      try {
+        const items = await getPreviewForCabang(cab.kode, null);
+        return { kode_cabang: cab.kode, nama_cabang: cab.nama, items };
+      } catch (error) {
+        console.error(
+          `[EXPORT ALL] Gagal ambil data cabang ${cab.kode}:`,
+          error.message,
+        );
+        return {
+          kode_cabang: cab.kode,
+          nama_cabang: cab.nama,
+          items: [],
+          error: error.message,
+        };
+      }
+    }),
+  );
+
+  const resultMap = new Map(nonKdcResults.map((r) => [r.kode_cabang, r]));
+  const kprItems = resultMap.get("KPR")?.items ?? [];
+  const newStoreItems = resultMap.get(VIRTUAL_NEW_STORE_KODE)?.items ?? [];
+
+  const kdcCabang = cabangList.find((c) => c.kode === "KDC");
+  if (kdcCabang) {
     try {
-      const items = await getPreviewForCabang(cab.kode, periode);
-      result.push({ kode_cabang: cab.kode, nama_cabang: cab.nama, items });
+      const kdcItems = await getPreviewDataKDC(kprItems, newStoreItems);
+      resultMap.set("KDC", {
+        kode_cabang: kdcCabang.kode,
+        nama_cabang: kdcCabang.nama,
+        items: kdcItems,
+      });
     } catch (error) {
-      console.error(
-        `[EXPORT ALL] Gagal ambil data cabang ${cab.kode}:`,
-        error.message,
-      );
-      result.push({
-        kode_cabang: cab.kode,
-        nama_cabang: cab.nama,
+      console.error(`[EXPORT ALL] Gagal ambil data cabang KDC:`, error.message);
+      resultMap.set("KDC", {
+        kode_cabang: kdcCabang.kode,
+        nama_cabang: kdcCabang.nama,
         items: [],
         error: error.message,
       });
     }
   }
 
-  return result;
+  // Kembalikan sesuai urutan cabangList asli
+  return cabangList.map((cab) => resultMap.get(cab.kode));
 };
 
-// Preview buffer untuk toko yang BELUM ADA fisiknya. Aturan simple:
-// - Top 10 barang terlaris GLOBAL → kategori "large"
-// - Sisanya → kategori "small"
-// Tidak ada avg_per_bulan (karena belum ada histori penjualan toko ini),
-// dan real_stok SELALU 0 (toko belum dibuka, belum ada barang sama sekali).
+// ── Preview buffer untuk Simulasi Toko Baru (Paralel) ─────
 const getPreviewDataNewStore = async () => {
-  const skuRowsRaw = await getEligibleSkus(
-    VIRTUAL_NEW_STORE_KODE,
-    false,
-    EXCLUDED_KODES_VIRTUAL_CABANG,
-  );
+  const [skuRowsRaw, top10GlobalSet] = await Promise.all([
+    getEligibleSkus(
+      VIRTUAL_NEW_STORE_KODE,
+      false,
+      EXCLUDED_KODES_VIRTUAL_CABANG,
+    ),
+    getTop10GlobalPareto(),
+  ]);
 
-  // [BARU] Sama seperti KPR — barang RESZO tidak dihitung untuk simulasi toko baru
   const skuRows = skuRowsRaw.filter((r) => !isReszoKode(r.kode));
 
-  const top10GlobalSet = await getTop10GlobalPareto();
-
-  const result = skuRows.map((row) => {
+  return skuRows.map((row) => {
     const isTopPareto = top10GlobalSet.has(row.kode);
     const salesKategori = isTopPareto ? "large" : "small";
 
     let bufferValue = getBufferValue(row.ukuran, salesKategori);
-
-    // Reduksi 50% — konsisten dengan aturan toko normal (kecuali persis 5)
     if (bufferValue !== 5) {
       bufferValue = Math.round(bufferValue * 0.5);
     }
@@ -770,8 +873,6 @@ const getPreviewDataNewStore = async () => {
       real_stok: 0,
     };
   });
-
-  return result;
 };
 
 const getDetailSpkByItem = async (kode, ukuran) => {
@@ -794,7 +895,7 @@ const getDetailSpkByItem = async (kode, ukuran) => {
         AND spkd.spkd_ukuran = ?
         AND spk.spk_aktif = 'Y'
         AND spk.spk_close = 0
-        AND YEAR(spk.spk_tanggal) >= 2026
+        AND spk.spk_tanggal >= '2026-01-01'
         AND spk.user_create IN ('ADIN', 'LUTFI')
       GROUP BY spkd.spkd_nomor, spkd.spkd_ukuran
       HAVING qty_sisa > 0
@@ -806,7 +907,6 @@ const getDetailSpkByItem = async (kode, ukuran) => {
   return rows;
 };
 
-// ── Fungsi lain tidak berubah ────────────────────────────
 const getConfig = async (cabang) => {
   const [rows] = await pool.query(
     "SELECT * FROM tbuffer_config WHERE bfc_cab = ?",
@@ -867,20 +967,17 @@ const saveCalculatedBuffer = async (cabang, itemsArray, userKode) => {
   try {
     await connection.beginTransaction();
 
-    // Pecah jadi batch agar ringan (1000 item per eksekusi)
     const batchSize = 1000;
     for (let i = 0; i < itemsArray.length; i += batchSize) {
       const batch = itemsArray.slice(i, i + batchSize);
-
-      // Siapkan array data: [cabang, kode, ukuran, min, max, user, date]
       const values = batch.map((item) => [
         cabang,
         item.kode,
         item.ukuran,
         item.min,
         item.max,
-        userKode || "SYS", // User update
-        new Date(), // Date update
+        userKode || "SYS",
+        new Date(),
       ]);
 
       const query = `
@@ -894,7 +991,6 @@ const saveCalculatedBuffer = async (cabang, itemsArray, userKode) => {
           date_update = VALUES(date_update)
       `;
 
-      // Eksekusi Bulk
       await connection.query(query, [values]);
     }
 
@@ -916,8 +1012,6 @@ const saveCalculatedBufferKDC = async (itemsArray) => {
   try {
     await connection.beginTransaction();
 
-    // ── 1. [BARU] BERSIHKAN BUFFER BARANG NON-REGULER TERLEBIH DAHULU ──
-    // Reset mindc & maxdc menjadi 0 untuk semua barang selain REGULER
     await connection.query(`
       UPDATE tbarangdc_dtl b
       JOIN tbarangdc a ON a.brg_kode = b.brgd_kode
@@ -925,21 +1019,8 @@ const saveCalculatedBufferKDC = async (itemsArray) => {
       WHERE IFNULL(a.brg_ktgp, '') != 'REGULER'
     `);
 
-    // ── 2. UPDATE BUFFER BARANG REGULER HASIL KALKULASI ──
-    const query = `
-      UPDATE tbarangdc_dtl 
-      SET brgd_mindc = ?, brgd_maxdc = ?
-      WHERE brgd_kode = ? AND brgd_ukuran = ?
-    `;
-
-    for (const item of itemsArray) {
-      await connection.query(query, [
-        item.min,
-        item.max,
-        item.kode,
-        item.ukuran,
-      ]);
-    }
+    // Bulk update per 500 baris (menggantikan loop N+1 query)
+    await bulkUpdateBufferKdc(connection, itemsArray, 500);
 
     await connection.commit();
     return {
@@ -965,13 +1046,12 @@ const getStokPerCabang = async (kode, ukuran) => {
       AND m.mst_cab = g.gdg_kode AND m.mst_aktif = 'Y'
     GROUP BY g.gdg_kode, g.gdg_nama
     ORDER BY stok DESC
-  `,
+    `,
     [kode, ukuran],
   );
   return rows;
 };
 
-// Ambil barang sesional beserta kategori yang sudah disetting
 const getSesionalItems = async (cabang) => {
   const [rows] = await pool.query(
     `
@@ -981,7 +1061,6 @@ const getSesionalItems = async (cabang) => {
         CONCAT(a.brg_jeniskaos,' ',a.brg_tipe,' ',a.brg_lengan,' ',a.brg_jeniskain,' ',a.brg_warna),
         '\\\\s+', ' '
       )) AS nama,
-      -- Ambil setting yang sudah ada (NULL jika belum pernah di-set)
       s.bsc_kategori AS sales_kategori
     FROM tbarangdc a
     LEFT JOIN tbuffer_sesional_config s
@@ -993,14 +1072,13 @@ const getSesionalItems = async (cabang) => {
     GROUP BY a.brg_kode, a.brg_jeniskaos, a.brg_tipe,
              a.brg_lengan, a.brg_jeniskain, a.brg_warna
     ORDER BY nama
-  `,
+    `,
     [cabang],
   );
   return rows;
 };
 
 const saveSesionalItems = async (cabang, items) => {
-  // Hanya proses item yang sudah dipilih kategorinya
   const toSave = items.filter((i) => i.sales_kategori !== null);
 
   if (toSave.length === 0) {
@@ -1011,17 +1089,21 @@ const saveSesionalItems = async (cabang, items) => {
   try {
     await connection.beginTransaction();
 
-    for (const item of toSave) {
-      // Simpan satu record per kode (tanpa ukuran) — ukuran akan menyesuaikan saat kalkulasi
-      await connection.query(
-        `
-        INSERT INTO tbuffer_sesional_config (bsc_cab, bsc_kode, bsc_ukuran, bsc_kategori)
-        VALUES (?, ?, '*', ?)
-        ON DUPLICATE KEY UPDATE bsc_kategori = VALUES(bsc_kategori)
+    const values = toSave.map((item) => [
+      cabang,
+      item.kode,
+      "*",
+      item.sales_kategori,
+    ]);
+
+    await connection.query(
+      `
+      INSERT INTO tbuffer_sesional_config (bsc_cab, bsc_kode, bsc_ukuran, bsc_kategori)
+      VALUES ?
+      ON DUPLICATE KEY UPDATE bsc_kategori = VALUES(bsc_kategori)
       `,
-        [cabang, item.kode, item.sales_kategori],
-      );
-    }
+      [values],
+    );
 
     await connection.commit();
     return { message: `${toSave.length} barang sesional berhasil disimpan.` };
@@ -1033,69 +1115,10 @@ const saveSesionalItems = async (cabang, items) => {
   }
 };
 
-// ── Helper: ambil daftar SKU yang layak dihitung buffer-nya ─
-// requireStock=true  → SKU harus punya stok fisik > 0 di cabang tsb (perilaku lama, untuk toko normal)
-// requireStock=false → SEMUA SKU REGULER aktif diikutkan tanpa syarat stok
-//                       (dipakai KHUSUS untuk KPR, karena KPR tidak pernah
-//                       menyimpan baris stok sendiri di tmasterstok — histori
-//                       penjualannya tetap harus terhitung)
-// excludeKodes       → [BARU] daftar kode barang yang DIKECUALIKAN sama sekali
-//                       dari hasil (dipakai untuk KPR & Simulasi Toko Baru —
-//                       DTF METERAN & EMBLEM BORDIR bukan barang jadi/kaos,
-//                       tidak relevan dihitung sebagai demand buffer di
-//                       konteks itu)
-const getEligibleSkus = async (cabang, requireStock, excludeKodes = []) => {
-  let excludeFilter = "";
-  const params = [cabang];
-  if (excludeKodes.length > 0) {
-    excludeFilter = `AND b.brgd_kode NOT IN (${excludeKodes.map(() => "?").join(",")})`;
-    params.push(...excludeKodes);
-  }
-
-  const [skuRows] = await pool.query(
-    `
-    SELECT 
-      b.brgd_kode AS kode,
-      TRIM(REGEXP_REPLACE(
-        CONCAT(a.brg_jeniskaos,' ',a.brg_tipe,' ',a.brg_lengan,' ',a.brg_jeniskain,' ',a.brg_warna),
-        '\\\\s+', ' '
-      )) AS nama,
-      b.brgd_ukuran AS ukuran,
-      CASE 
-        WHEN a.brg_ktgp = 'REGULER' THEN 'reg'
-        WHEN a.brg_ktgp = 'SESIONAL' THEN 'sea'
-        WHEN a.brg_ktgp = 'PESANAN' THEN 'ord'
-        ELSE 'lainnya'
-      END AS kategori_produk,
-      IFNULL((
-        SELECT SUM(mst_stok_in - mst_stok_out)
-        FROM tmasterstok
-        WHERE mst_brg_kode = b.brgd_kode
-          AND mst_ukuran = b.brgd_ukuran
-          AND mst_cab = ?
-          AND mst_aktif = 'Y'
-      ), 0) AS real_stok
-    FROM tbarangdc a
-    JOIN tbarangdc_dtl b ON a.brg_kode = b.brgd_kode
-    WHERE a.brg_aktif = 0 AND a.brg_logstok = 'Y'
-      AND a.brg_ktgp = 'REGULER' 
-      AND b.brgd_ukuran NOT IN ('ALLSIZE', 'XS', '4XL', '5XL', '6XL', '7XL', '8XL', '9XL', '10XL', 'OVERSIZE', 'JUMBO') 
-      ${excludeFilter}
-    GROUP BY b.brgd_kode, b.brgd_ukuran
-    ORDER BY nama, b.brgd_ukuran
-  `,
-    params,
-  );
-  return skuRows;
-};
-
 const generateMonthlyLog = async () => {
   const now = new Date();
   const periode = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
 
-  // [UBAH] KPR dikecualikan dari loop toko biasa — KPR tidak dipasangi buffer.
-  // KF1 & SL1 juga dikecualikan — mix barang beda total, tidak relevan
-  // dihitung dengan rumus buffer toko reguler.
   const excludePlaceholders = EXCLUDED_BUFFER_CABANG.map(() => "?").join(",");
   const [cabangRows] = await pool.query(
     `SELECT gdg_kode FROM tgudang 
@@ -1105,14 +1128,12 @@ const generateMonthlyLog = async () => {
 
   const results = { success: [], failed: [] };
 
-  // [FIX] Loop per cabang, transaksi terpisah per cabang — bukan 1 transaksi
-  // raksasa yang menahan koneksi selama SELURUH proses berjalan.
   for (const cab of cabangRows) {
     const cabang = cab.gdg_kode;
     const startTime = Date.now();
     try {
       console.log(`[BUFFER CRON] Mulai proses cabang ${cabang}...`);
-      const dataToko = await getPreviewData(cabang); // pakai pool, di luar transaksi — read-only aman
+      const dataToko = await getPreviewData(cabang);
 
       if (dataToko && dataToko.length > 0) {
         const connection = await pool.getConnection();
@@ -1173,49 +1194,55 @@ const generateMonthlyLog = async () => {
         error.message,
       );
       results.failed.push({ cabang, error: error.message });
-      // [FIX] Lanjut ke cabang berikutnya, jangan hentikan seluruh proses
     }
   }
 
-  // [BARU] Hitung demand KPR terpisah — HANYA untuk KDC, tidak disimpan
-  // sebagai buffer toko KPR sendiri
-  let kprData = [];
-  try {
-    console.log(`[BUFFER CRON] Mulai hitung demand KPR (untuk KDC)...`);
-    kprData = await getPreviewData("KPR", {
-      requireStock: false,
-      excludeKodes: EXCLUDED_KODES_VIRTUAL_CABANG,
-    });
-    console.log(`[BUFFER CRON] Demand KPR: ${kprData.length} item.`);
-  } catch (error) {
-    console.error(`[BUFFER CRON] Gagal hitung demand KPR:`, error.message);
-    results.failed.push({ cabang: "KPR (demand only)", error: error.message });
-  }
+  // Hitung demand KPR & Simulasi Toko Baru secara paralel
+  const [kprData, newStoreData] = await Promise.all([
+    (async () => {
+      try {
+        console.log(`[BUFFER CRON] Mulai hitung demand KPR (untuk KDC)...`);
+        const res = await getPreviewData("KPR", {
+          requireStock: false,
+          excludeKodes: EXCLUDED_KODES_VIRTUAL_CABANG,
+        });
+        console.log(`[BUFFER CRON] Demand KPR: ${res.length} item.`);
+        return res;
+      } catch (error) {
+        console.error(`[BUFFER CRON] Gagal hitung demand KPR:`, error.message);
+        results.failed.push({
+          cabang: "KPR (demand only)",
+          error: error.message,
+        });
+        return [];
+      }
+    })(),
+    (async () => {
+      try {
+        console.log(
+          `[BUFFER CRON] Mulai hitung demand Simulasi Toko Baru (untuk KDC)...`,
+        );
+        const res = await getPreviewDataNewStore();
+        console.log(
+          `[BUFFER CRON] Demand Simulasi Toko Baru: ${res.length} item.`,
+        );
+        return res;
+      } catch (error) {
+        console.error(
+          `[BUFFER CRON] Gagal hitung demand Simulasi Toko Baru:`,
+          error.message,
+        );
+        results.failed.push({
+          cabang: "TOKO_BARU (demand only)",
+          error: error.message,
+        });
+        return [];
+      }
+    })(),
+  ]);
 
-  // [BARU] Hitung demand Simulasi Toko Baru terpisah
-  let newStoreData = [];
+  // KDC — transaksi terpisah dengan bulk update
   try {
-    console.log(
-      `[BUFFER CRON] Mulai hitung demand Simulasi Toko Baru (untuk KDC)...`,
-    );
-    newStoreData = await getPreviewDataNewStore();
-    console.log(
-      `[BUFFER CRON] Demand Simulasi Toko Baru: ${newStoreData.length} item.`,
-    );
-  } catch (error) {
-    console.error(
-      `[BUFFER CRON] Gagal hitung demand Simulasi Toko Baru:`,
-      error.message,
-    );
-    results.failed.push({
-      cabang: "TOKO_BARU (demand only)",
-      error: error.message,
-    });
-  }
-
-  // KDC — transaksi terpisah lagi, setelah semua toko selesai
-  try {
-    // [FIX] Teruskan kprData dan newStoreData agar query tidak berjalan dua kali
     const dataKDC = await getPreviewDataKDC(kprData, newStoreData);
     if (dataKDC && dataKDC.length > 0) {
       const connection = await pool.getConnection();
@@ -1229,12 +1256,8 @@ const generateMonthlyLog = async () => {
           WHERE IFNULL(a.brg_ktgp, '') != 'REGULER'
         `);
 
-        for (const item of dataKDC) {
-          await connection.query(
-            `UPDATE tbarangdc_dtl SET brgd_mindc = ?, brgd_maxdc = ? WHERE brgd_kode = ? AND brgd_ukuran = ?`,
-            [item.min, item.max, item.kode, item.ukuran],
-          );
-        }
+        // Bulk update per 500 baris
+        await bulkUpdateBufferKdc(connection, dataKDC, 500);
 
         const logKdcValues = dataKDC.map((item) => [
           periode,
